@@ -36,7 +36,7 @@ class batch {
 
 // Runs the task for the batch and drops its value; the detached frame self-destroys.
 // The pointer is the caller's task, which outlives the call because sync_run blocks.
-template <class T>
+template <typename T>
 task<> counted(task<T> *t, batch *b) {
     (void)co_await *t;
     b->count_down();
@@ -44,14 +44,14 @@ task<> counted(task<T> *t, batch *b) {
 
 // Holds the callable inside a frame: a lambda coroutine keeps its closure as "this", so the
 // closure must outlive the frame it starts.
-template <class F>
+template <typename F>
 task<> invoked(F make) {
     co_await make();
 }
 
 } // namespace detail
 
-template <class... T>
+template <typename... T>
 void run(task<T> &&...tasks) {
     if (!(scheduler::submit(std::move(tasks)) && ...))
         throw std::runtime_error{"scheduler is full"};
@@ -69,7 +69,7 @@ void run(R &&tasks) {
             throw std::runtime_error{"scheduler is full"};
 }
 
-template <class... T>
+template <typename... T>
 void run_at(unsigned index, task<T> &&...tasks) {
     if (!(scheduler::submit_at(index, std::move(tasks)) && ...))
         throw std::runtime_error{"scheduler is full"};
@@ -87,7 +87,7 @@ void run_at(unsigned index, R &&tasks) {
             throw std::runtime_error{"scheduler is full"};
 }
 
-template <class... T>
+template <typename... T>
 void sync_run(task<T> &&...tasks) {
     detail::batch done{static_cast<unsigned>(sizeof...(T))};
     bool          all        = true;
@@ -123,7 +123,7 @@ void sync_run(R &&tasks) {
         throw std::runtime_error{"scheduler is full"};
 }
 
-template <class... T>
+template <typename... T>
 void sync_run_at(unsigned index, task<T> &&...tasks) {
     detail::batch done{static_cast<unsigned>(sizeof...(T))};
     bool          all        = true;

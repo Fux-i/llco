@@ -8,7 +8,7 @@
 namespace llco {
 
 // Resumes the current coroutine on another executor instead of continuing inline.
-template <class E>
+template <typename E>
 class [[LLCO_AWAIT_HINT]] resume_on_awaiter {
   private:
     E &m_executor;

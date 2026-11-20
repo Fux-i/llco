@@ -5,8 +5,8 @@
 
 #include <atomic>
 #include <memory>
-#include <span>
 #include <mutex>
+#include <span>
 #include <thread>
 #include <vector>
 
@@ -38,8 +38,8 @@ class scheduler {
     // (Re)builds the pool, stopping whatever was already running; count 0 means a single engine.
     // cpus pins engine i to cpus[i % size], which isolated cores need (ADR-0013); empty leaves
     // every engine unpinned and the scheduler hands placement to the kernel.
-    static void init(unsigned count = std::thread::hardware_concurrency(),
-                     std::span<const unsigned> cpus = {});
+    static void init(unsigned                  count = std::thread::hardware_concurrency(),
+                     std::span<const unsigned> cpus  = {});
 
     // Stops every engine, each draining what was already queued; submit afterwards returns false.
     // The engines stay readable for their counters until the next init().
@@ -52,13 +52,13 @@ class scheduler {
     static auto engine_at(unsigned index) -> engine &;
 
     // picks an engine and hands the frame over; false when stopped or every queue is full
-    template <class T>
+    template <typename T>
     [[LLCO_DISCARD_HINT]]
     static auto submit(task<T> &&t) -> bool;
 
     // pins the frame to one engine, without the round-robin lap; false when stopped or that
     // engine is full, so index must be below size()
-    template <class T>
+    template <typename T>
     [[LLCO_DISCARD_HINT]]
     static auto submit_at(unsigned index, task<T> &&t) -> bool;
 };

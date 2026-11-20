@@ -36,7 +36,7 @@ class engine {
     std::atomic<int>                        m_event_fd{-1};
     std::atomic<bool>                       m_idle{false};
     std::optional<unsigned>                 m_cpu; // core for the loop thread, empty means unpinned
-    std::function<void()>                   m_before_idle; // test hook, runs right before the idle mark
+    std::function<void()> m_before_idle;           // test hook, runs right before the idle mark
 #if LLCO_TRACE
     std::string m_lane;
 #endif
@@ -97,12 +97,12 @@ class engine {
     auto drain() -> std::size_t;
 
     // transfers ownership; false when full (the frame is destroyed)
-    template <class T>
+    template <typename T>
     [[LLCO_DISCARD_HINT]]
     auto spawn(task<T> &&t) noexcept -> bool;
 
     // hands a released frame over; false leaves ownership with the caller (unlike spawn)
-    template <class P>
+    template <typename P>
     [[LLCO_DISCARD_HINT]]
     auto try_adopt(std::coroutine_handle<P> handle) noexcept -> bool;
 

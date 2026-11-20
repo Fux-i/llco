@@ -7,7 +7,7 @@
 namespace llco {
 
 // blocks the calling thread until the task finishes, then returns its value
-template <class T>
+template <typename T>
 auto sync_wait(task<T> &&t) -> T {
     std::binary_semaphore done{0};
     t.handle().promise().set_completion(done);

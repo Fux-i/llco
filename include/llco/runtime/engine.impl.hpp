@@ -222,13 +222,13 @@ inline auto engine::drain() -> std::size_t {
     return count;
 }
 
-template <class P>
+template <typename P>
 auto engine::try_adopt(std::coroutine_handle<P> handle) noexcept -> bool {
     handle.promise().set_detached(m_exception_handler);
     return try_add(handle);
 }
 
-template <class T>
+template <typename T>
 auto engine::spawn(task<T> &&t) noexcept -> bool {
     auto handle = t.release();
     if (try_adopt(handle))

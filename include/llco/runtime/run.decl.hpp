@@ -10,7 +10,7 @@
 namespace llco {
 
 // Submits every task and returns; throws std::runtime_error on the first rejection (ADR-0004).
-template <class... T>
+template <typename... T>
 void run(task<T> &&...tasks);
 
 // Runs what the callable returns, e.g. llco::run([] -> task<> { co_return; });
@@ -23,7 +23,7 @@ void run(R &&tasks);
 
 // Pins every task to one engine and returns; throws std::runtime_error on the first rejection,
 // and index must be below scheduler::size() (ADR-0012).
-template <class... T>
+template <typename... T>
 void run_at(unsigned index, task<T> &&...tasks);
 
 // Pins what the callable returns to one engine and returns.
@@ -35,7 +35,7 @@ template <TaskBatch R>
 void run_at(unsigned index, R &&tasks);
 
 // Submits every task and blocks until all of them have finished.
-template <class... T>
+template <typename... T>
 void sync_run(task<T> &&...tasks);
 
 // Runs what the callable returns, then blocks.
@@ -48,7 +48,7 @@ void sync_run(R &&tasks);
 
 // Pins every task to one engine and blocks until all of them have finished; throws
 // std::runtime_error on the first rejection, and must not run on that engine (ADR-0012).
-template <class... T>
+template <typename... T>
 void sync_run_at(unsigned index, task<T> &&...tasks);
 
 // Pins what the callable returns to one engine, then blocks.

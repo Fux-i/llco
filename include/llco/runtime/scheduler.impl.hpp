@@ -30,8 +30,7 @@ inline void scheduler::start(unsigned count, std::span<const unsigned> cpus) {
 #if LLCO_TRACE
         m_engines.back()->set_lane("engine-" + std::to_string(i));
 #endif
-        m_engines.back()->start(cpus.empty() ? std::nullopt
-                                             : std::optional{cpus[i % cpus.size()]});
+        m_engines.back()->start(cpus.empty() ? std::nullopt : std::optional{cpus[i % cpus.size()]});
     }
 }
 
@@ -70,7 +69,7 @@ inline auto scheduler::engine_at(unsigned index) -> engine & {
     return *s.m_engines[index];
 }
 
-template <class T>
+template <typename T>
 auto scheduler::submit(task<T> &&t) -> bool {
     auto &s = instance();
     s.ensure_started();
@@ -90,7 +89,7 @@ auto scheduler::submit(task<T> &&t) -> bool {
     return false;
 }
 
-template <class T>
+template <typename T>
 auto scheduler::submit_at(unsigned index, task<T> &&t) -> bool {
     auto &s = instance();
     s.ensure_started();

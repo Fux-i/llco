@@ -14,7 +14,7 @@ namespace llco {
 namespace detail {
 
 // Value slot behind event<T>; the void case stores nothing.
-template <class T>
+template <typename T>
 class event_value {
   private:
     std::optional<T> m_slot;
@@ -40,7 +40,7 @@ class event_value<void> {
 } // namespace detail
 
 // One-shot broadcast: every waiter resumes after set(), each with its own copy of the value.
-template <class T = void>
+template <typename T = void>
 class event {
   private:
     struct node {
@@ -104,7 +104,7 @@ class event {
     event() = default;
     CLASS_NO_COPY_MOVE(event);
 
-    template <class U = T>
+    template <typename U = T>
     void set(std::type_identity_t<U> value)
         requires(!std::is_void_v<U>)
     {
@@ -114,7 +114,7 @@ class event {
         publish();
     }
 
-    template <class U = T>
+    template <typename U = T>
     void set()
         requires std::is_void_v<U>
     {

@@ -125,17 +125,15 @@ inline auto cancel_awaiter::await_ready() const noexcept -> bool {
 
 inline void cancel_awaiter::await_suspend(std::coroutine_handle<> handle) {
     auto *sqe = m_ring->next_sqe();
-    ::io_uring_prep_cancel_fd(sqe, m_fd, 0);
+    ::io_uring_prep_cancel_fd(sqe, m_fd, IORING_ASYNC_CANCEL_ALL);
     ::io_uring_sqe_set_data(sqe, static_cast<completion *>(this));
     track(*m_ring, handle);
 }
 
 inline auto cancel_awaiter::await_resume() const noexcept -> std::expected<bool, std::error_code> {
-    if (m_result == -ENOENT)
-        return false;
     if (m_result < 0)
         return std::unexpected{std::error_code{-m_result, std::system_category()}};
-    return true;
+    return m_result > 0; // the kernel reports how many ops it cancelled
 }
 
 inline auto accept(ring &owner, int listener) -> accept_awaiter {

@@ -82,7 +82,7 @@ class [[LLCO_AWAIT_HINT]] connect_awaiter : public completion {
     auto await_resume() const noexcept -> std::expected<void, std::error_code>;
 };
 
-// One cancellation request for whatever is in flight on a descriptor.
+// One cancellation request for every running op on a descriptor.
 class [[LLCO_AWAIT_HINT]] cancel_awaiter : public completion {
   private:
     ring *m_ring;
@@ -97,7 +97,8 @@ class [[LLCO_AWAIT_HINT]] cancel_awaiter : public completion {
     // Prepares the cancel; the loop submits it.
     void await_suspend(std::coroutine_handle<> handle);
 
-    // True when something was cancelled, false when nothing was in flight; check has_value() first.
+    // True when at least one op was cancelled, false when none was running; check has_value()
+    // first.
     auto await_resume() const noexcept -> std::expected<bool, std::error_code>;
 };
 
@@ -125,7 +126,7 @@ auto accept(ring &owner, int listener) -> accept_awaiter;
 // Connects to a loopback address; IPv4 only, because the address is a sockaddr_in.
 auto connect(ring &owner, int fd, const ::sockaddr_in &address) -> connect_awaiter;
 
-// Cancels every op in flight on fd; the cancelled op itself completes with ECANCELED.
+// Cancels every running op on fd; each cancelled op completes with ECANCELED.
 auto cancel(ring &owner, int fd) -> cancel_awaiter;
 
 // Deadline in the form a timeout op expects; it must outlive the op.

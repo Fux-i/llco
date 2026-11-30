@@ -487,6 +487,57 @@ TEST(io, cancel_stops_a_pending_accept) {
     ::close(listener);
 }
 
+TEST(io, cancel_cancels_every_running_op_on_fd) {
+    io::ring  r;
+    const int listener = net::listen_tcp(0);
+
+    auto first  = accept_once(&r, listener);
+    auto second = accept_once(&r, listener);
+    first.resume();
+    second.resume();
+    r.submit(); // both accepts sit in the kernel now
+
+    auto canceller = cancel_once(&r, listener);
+    canceller.resume();
+    r.submit();
+
+    const bool settled = wait_until([&] {
+        r.reap();
+        return first.handle().done() && second.handle().done() && canceller.handle().done();
+    });
+    ASSERT_TRUE(settled) << "an accept on the canceled fd was left pending";
+
+    const auto cancelled = canceller.result();
+    ASSERT_TRUE(cancelled) << cancelled.error().message();
+    EXPECT_TRUE(*cancelled) << "the cancel found nothing to cancel";
+
+    const auto first_got  = first.result();
+    const auto second_got = second.result();
+    ASSERT_FALSE(first_got) << "a canceled accept reported success";
+    ASSERT_FALSE(second_got) << "a canceled accept reported success";
+    EXPECT_EQ(first_got.error().value(), ECANCELED);
+    EXPECT_EQ(second_got.error().value(), ECANCELED);
+    EXPECT_EQ(r.running_io(), 0U);
+    ::close(listener);
+}
+
+TEST(io, cancel_reports_nothing_running) {
+    io::ring  r;
+    const int listener = net::listen_tcp(0);
+
+    auto canceller = cancel_once(&r, listener);
+    canceller.resume();
+    r.submit();
+    while (!canceller.handle().done())
+        r.reap();
+
+    const auto cancelled = canceller.result();
+    ASSERT_TRUE(cancelled) << cancelled.error().message();
+    EXPECT_FALSE(*cancelled) << "the cancel reported an op although nothing was running";
+    EXPECT_EQ(r.running_io(), 0U);
+    ::close(listener);
+}
+
 TEST(io, engine_dispatches_completion) {
     std::array<int, 2> fds{};
     ASSERT_EQ(::pipe(fds.data()), 0);

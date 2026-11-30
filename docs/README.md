@@ -25,6 +25,7 @@
 | [0011](adr/0011-task-is-move-only.md) | task 是 move-only | 拷贝删除、移动转移帧所有权，容器批量提交因此成立。 |
 | [0012](adr/0012-run-at-pins-a-task.md) | run_at：把任务钉在一个 engine 上 | `submit_at` 不做沿环重试，满载或停机时抛 `std::runtime_error`。 |
 | [0013](adr/0013-engine-affinity.md) | engine 可以绑定到一个核 | 亲和性归 engine，`init(count, cpus)` 显式传核表才绑；一个 engine 一个核，绑不上就退化为不绑。 |
+| [0014](adr/0014-io-cancel-all-and-timeout.md) | io::cancel 取消 fd 上的每一个 op，新增 io::timeout | `cancel` 带 `IORING_ASYNC_CANCEL_ALL`，返回「有没有取消掉」；`timeout` 到期为 `true`，`count` 个完成先到为 `false`。 |
 
 ## [roadmap.md](roadmap.md)
 

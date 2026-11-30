@@ -137,10 +137,10 @@ const int winner = co_await first->wait();
 一条连接 = 一个 detached 协程：`accept` 拿到 fd → `recv`/`send` 循环 → 读回 0（EOF）或异常 → `shutdown(SHUT_WR)` → `close`。`accept_loop` 自己也是协程，每接一个连接就提交一个回显任务。调用点用的是两个轻量封装（`net::connection` / `net::listener`），`io::` 层仍然只认显式 `ring&`。
 
 - **数据面只走 `send`/`recv`**：`IORING_OP_WRITE` 在 peer 已关闭时 `res=-32` 且**真的投递 SIGPIPE**（SIG_DFL 下杀进程），`IORING_OP_SEND` 不会；`io::send` 硬编码 `MSG_NOSIGNAL`，不赌内核版本。`read`/`write` 只给 pipe 与文件（ADR-0007）。
-- **提交时机**：`accept`/`connect`/`cancel` 与读写共用同一条路径——awaiter 只填 SQE，循环统一 `submit`；`connect` 的 `sockaddr_in` 被内核在提交时拷走，所以地址只需活到协程挂起期间。
-- **关停**：`stop()` 要等 `running_io() == 0`，而监听 fd 上的 pending accept 永远等不到——`io::cancel(ring, fd)` 把它打断成 `-ECANCELED`；cancel 自己返回 `0`，没有可取消的 op 时 `-ENOENT`（映射成 `false`，不是异常）。demo 的收尾是：信号 → `sync_run_at(0, ...)` 调 cancel → `stop()` → `close(listener)`。
+- **提交时机**：`accept`/`connect`/`cancel`/`timeout` 与读写共用同一条路径——awaiter 只填 SQE，循环统一 `submit`；`connect` 的 `sockaddr_in` 被内核在提交时拷走，所以地址只需活到协程挂起期间。
+- **关停**：`stop()` 要等 `running_io() == 0`，而监听 fd 上的 pending accept 永远等不到——`io::cancel(ring, fd)` 把它打断成 `-ECANCELED`；cancel 取消该 fd 上全部未完成 op，自己返回取消掉的个数，没有可取消的 op 时返回 `0`（映射成 `false`，不是异常）。demo 的收尾是：信号 → `sync_run_at(0, ...)` 调 cancel → `stop()` → `close(listener)`。
 - **fd 契约**：listener 与 accepted fd 都是非阻塞 + close-on-exec；关掉之前该 fd 上不能有未完成 op。IPv4 only（`connect` 收 `sockaddr_in`）。
-- **错误语义**：内核返回值可能是负数的稳态操作（read/write/recv/send/accept/connect/cancel）一律返回 `std::expected<T, std::error_code>`，不抛；只有启动期与不变量失败才抛，未捕获即终止（ADR-0009）。
+- **错误语义**：内核返回值可能是负数的稳态操作（read/write/recv/send/accept/connect/cancel/timeout）一律返回 `std::expected<T, std::error_code>`，不抛；只有启动期与不变量失败才抛，未捕获即终止（ADR-0009）。
 - **两个轻量封装**：`net::connection{fd}` / `net::listener{port}` 把当前 engine 的 ring 和 fd 收进对象，`{ring, fd}` / `{ring, port}` 留给 manual engine、caller 线程与非默认归属（ADR-0012）——成员函数直接返回 awaiter（`conn.recv(buf)`、`conn.send(view)`），`listener.accept()` 的 `await_resume` 是 `expected<connection, error_code>`，`listener.cancel()` 就是收尾那一发取消。fd 由析构关闭，`connection` 可 move（源置 -1），所以"把连接 move 进 `spawn` 的帧、帧被销毁时关 fd"是自动的。
 
 ### M13：连接由 scheduler 放置
@@ -181,7 +181,7 @@ include/llco/
 | queue | 别名 + 薄适配器 | 改 `runtime/queue.decl.hpp` 里的 `queue_backend`（容量常量在 `config.hpp`）；队列装什么元素由使用方自己写，engine 的成员类型在 `runtime/engine.decl.hpp` |
 | 放置规则 | 硬编码在 scheduler 里（一个原子游标，ADR-0005） | 出现第二种放置需求时再抽接口 |
 | IO | 只有一个实现（io_uring），具体类 + awaiter | 出现第二个后端时再抽接口；`io/ring.*` 管环与完成分发，`io/op.*` 是可等待操作，只许 op 依赖 ring |
-| 网络 | `send`/`recv` + `accept`/`connect` + `cancel`，IPv4 only | 要 IPv6 / 超时 / TLS 时再扩，不抽后端接口 |
+| 网络 | `send`/`recv` + `accept`/`connect` + `cancel` + `timeout`，IPv4 only | 要 IPv6 / TLS 时再扩，不抽后端接口 |
 | trace | 编译期开关 | `LLCO_TRACE=ON`（默认关，零开销） |
 
 热路径（queue）用静态多态保证内联；目前没有非热虚接口——放置规则硬编码（ADR-0005），出现第二种需求时再抽。CMake 只生成 `config.hpp`，不靠条件排除源码。
@@ -213,7 +213,7 @@ include/llco/
   - **提交 op 的线程一退出，内核就取消这个 op**（`-ECANCELED`，实测 `res=-125`）：停机排空必须发生在提交线程上。`io_uring_queue_exit` 同样不等也不取消（有 op 未完成时 37 µs 返回）。
   - **`IORING_OP_WRITE` 在 socket 上会 SIGPIPE**：peer 已 RST 时 `res=-32` 且信号真的投递（SIG_DFL 子进程被信号 13 杀死）；`IORING_OP_SEND` 在 flags=0 时就已抑制，`io::send` 仍显式带 `MSG_NOSIGNAL`。
   - `prep_accept` 的 flags 只作用于新 socket（`SOCK_NONBLOCK|SOCK_CLOEXEC`），不影响 accept 本身；`accept(NULL, NULL)` 合法；`prep_connect` 在提交时拷走地址，阻塞/非阻塞 socket 都能用。
-  - `prep_cancel_fd` 能打断 pending accept：cancel 的 CQE 先到（`0`），目标随后（`-ECANCELED`）；没有可取消的 op 时 cancel 返回 `-ENOENT`。
+  - `prep_cancel_fd` 能打断 pending accept：cancel 的 CQE 先到，目标随后（`-ECANCELED`）。带 `IORING_ASYNC_CANCEL_ALL` 时 cancel 的 `res` 是被取消的个数（同 fd 上 2 个未完成 read 就是 `2`），没有可取消的 op 时是 `0`；不带 `ALL` 时只停第一个匹配项，成功返回 `0`，没找到返回 `-ENOENT`。按 fd 取消碰不到 timeout，停定时器要按 `user_data` 取消。
   - 本机 `nc` 是 OpenBSD netcat 1.226（`/usr/bin/nc`，另有 `/usr/bin/netcat`），没有 `ncat`/`socat`；loopback 的 connect + echo 实测可用。
 - **唤醒只在循环阻塞时发生**（`strace -c -f`，1000 个任务）：`write` 1006 → 9、`read` 1009 → 14；饱和注入 10 万次 push 只唤醒 1 次。生产慢于消费时每次 push 都会唤醒（~88/250），因为线程确实处于阻塞状态。
 - **测试统一 30s 超时**：`gtest_discover_tests(... PROPERTIES TIMEOUT 30)`。M5 起有阻塞原语，实现写错会让用例挂死而不是失败，超时至少能让 ctest 报出来。
@@ -233,7 +233,7 @@ work stealing、协作式取消（`stop_token` 传播）、优先级队列、手
 - **scheduler 的生命周期与 submit 不并发**：`scheduler::init` / `stop` 只在启动与收尾调用，不得与 `submit` 并发——`init` 换的是整张 engine 表、`stop` 改的是 `m_running`，这些状态转换没有锁保护。
 - **`engine_at(i)` 的前置条件**：要求 `i < size()`。debug 构建里是 `assert`（本仓库五套 preset 都是 Release，`NDEBUG` 下断言不生效），release 构建没有运行时检查；从未 `init` 就 `stop()` 之后再取 engine，或 `i` 越界，都是未定义行为。
 - **`trace::flush` 只能在没有其它线程产生事件时调用**：典型时机是所有 engine 都已停止；lane 的 `push` 无锁，只往本线程缓冲里追加，flush 期间并发产生的事件会与写出竞争。
-- **`stop()` 对自我续期的任务无界**：连接上待完成的 `recv` 会让 `running_io` 永不归零，`stop()` 就一直等；这类任务需要先 `io::cancel` 打断。
+- **`stop()` 对自我续期的任务无界**：连接上待完成的 `recv` 会让 `running_io` 永不归零，`stop()` 就一直等；这类任务需要先 `io::cancel` 打断。未完成的 `io::timeout` 计入 `running_io`，所以长延时会让 `stop()` 等到到期。
 - **engine 默认不绑核**：`scheduler::init(count)` 不传核表时，engine 线程由内核放置。隔离核机器（`isolcpus`）上隔离核没有周期性负载均衡，一个进程的所有 engine 线程会挤在同一个核上，多 engine 因此不扩展；要测扩展性或部署到这类机器，必须用 `init(count, cpus)` 显式绑核（ADR-0013）。
-- **网络层边界**：IPv4 only（`connect` 收 `sockaddr_in`）；没有超时、没有 `TCP_NODELAY`、没有连接数上限。
+- **网络层边界**：IPv4 only（`connect` 收 `sockaddr_in`）；没有 `TCP_NODELAY`、没有连接数上限、没有连接级超时（`io::timeout` 只提供一个定时器 op，到期不会取消别的 op）。
 - **队列满载**：`scheduler::submit` 返回 `false` 且帧被销毁，调用方必须检查返回值（ADR-0004）。

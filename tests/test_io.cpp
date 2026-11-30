@@ -116,6 +116,16 @@ task<io_result<bool>> cancel_once(io::ring *r, int fd) {
     co_return co_await io::cancel(*r, fd);
 }
 
+task<io_result<bool>> timeout_once(io::ring *r, std::chrono::nanoseconds duration,
+                                   unsigned count = 0) {
+    co_return co_await io::timeout(*r, duration, count);
+}
+
+task<> hold_for(engine *e, std::chrono::nanoseconds duration) {
+    (void)co_await io::timeout(e->ring(), duration);
+    co_return;
+}
+
 task<io_result<void>> connect_once(io::ring *r, int fd, ::sockaddr_in address) {
     co_return co_await io::connect(*r, fd, address);
 }
@@ -536,6 +546,70 @@ TEST(io, cancel_reports_nothing_running) {
     EXPECT_FALSE(*cancelled) << "the cancel reported an op although nothing was running";
     EXPECT_EQ(r.running_io(), 0U);
     ::close(listener);
+}
+
+TEST(io, timeout_completes_at_the_deadline) {
+    io::ring       r;
+    constexpr auto grace = 40ms;
+
+    auto       t     = timeout_once(&r, grace);
+    const auto begin = std::chrono::steady_clock::now();
+    t.resume();
+    EXPECT_EQ(r.running_io(), 1U) << "preparing did not count the timer";
+    r.submit();
+    while (!t.handle().done())
+        r.reap();
+    const auto elapsed = std::chrono::steady_clock::now() - begin;
+
+    const auto expired = t.result();
+    ASSERT_TRUE(expired) << expired.error().message();
+    EXPECT_TRUE(*expired) << "a timer with no other completion must report the deadline";
+    EXPECT_GE(elapsed, grace / 2) << "the timer completed before the deadline";
+    EXPECT_EQ(r.running_io(), 0U);
+    EXPECT_EQ(r.completions(), 1U);
+}
+
+TEST(io, stop_waits_for_a_pending_timeout) {
+    constexpr auto grace = 60ms;
+
+    engine e;
+    e.start();
+    ASSERT_TRUE(e.spawn(hold_for(&e, grace)));
+    ASSERT_TRUE(wait_until([&] { return e.ring().running_io() == 1; }))
+        << "the timer never reached the ring";
+
+    const auto begin = std::chrono::steady_clock::now();
+    e.stop();
+    const auto elapsed = std::chrono::steady_clock::now() - begin;
+
+    EXPECT_GE(elapsed, grace / 2) << "stop() returned before the timer expired";
+    EXPECT_EQ(e.ring().running_io(), 0U);
+}
+
+TEST(io, timeout_reports_a_completion_that_arrives_first) {
+    io::ring           r;
+    std::array<int, 2> fds{};
+    ASSERT_EQ(::pipe(fds.data()), 0);
+    std::array<std::byte, 1> buffer{};
+
+    constexpr auto grace = 200ms;
+    auto reader = read_once(&r, fds[0], buffer);
+    auto timer  = timeout_once(&r, grace, 1);
+    reader.resume();
+    timer.resume();
+    r.submit();
+
+    ASSERT_EQ(::write(fds[1], "x", 1), 1);
+    const bool settled = wait_until([&] {
+        r.reap();
+        return reader.handle().done() && timer.handle().done();
+    });
+    ASSERT_TRUE(settled) << "the timer waited for the deadline although one completion arrived";
+
+    const auto expired = timer.result();
+    ASSERT_TRUE(expired) << expired.error().message();
+    EXPECT_FALSE(*expired) << "the timer reported the deadline after count completions arrived";
+    EXPECT_EQ(r.running_io(), 0U);
 }
 
 TEST(io, engine_dispatches_completion) {

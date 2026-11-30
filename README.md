@@ -93,7 +93,7 @@ echo_server 对照组，裸机 Ryzen 5 PRO 6650U + NixOS 6.18，4 KB 消息、�
 
 ## 已知限制
 
-- 没有取消与超时：`stop()` 要等 `running_io() == 0`，连接上待完成的 `recv` 必须先 `io::cancel` 才能退出。
+- 没有子任务级取消与超时：`io::cancel` 按 fd 取消，`io::timeout` 只做定时，到期不会取消别的 op。`stop()` 要等 `running_io() == 0`，连接上待完成的 `recv` 必须先 `io::cancel` 才能退出，未完成的 timer 也让 `stop()` 等到到期。
 - IPv4 only；`net::connection` 不设 `TCP_NODELAY`（示例与压测载体自己设）、没有连接数上限。
 - 队列有界（8192）：满载时 `scheduler::submit` 返回 `false` 并销毁帧（[ADR-0004](docs/adr/0004-full-queue-policy.md)）。
 - `scheduler` 是进程内单例，`init` / `stop` 不得与 `submit` 并发。

@@ -154,4 +154,32 @@ inline auto to_kernel_time(std::chrono::nanoseconds timeout) noexcept -> __kerne
     return __kernel_timespec{.tv_sec = secs.count(), .tv_nsec = nanos.count()};
 }
 
+inline timeout_awaiter::timeout_awaiter(ring &owner, std::chrono::nanoseconds duration,
+                                        unsigned count) noexcept
+    : m_ring{&owner}, m_deadline{to_kernel_time(duration)}, m_count{count} {}
+
+inline auto timeout_awaiter::await_ready() const noexcept -> bool {
+    return false;
+}
+
+inline void timeout_awaiter::await_suspend(std::coroutine_handle<> handle) {
+    auto *sqe = m_ring->next_sqe();
+    ::io_uring_prep_timeout(sqe, &m_deadline, m_count, 0);
+    ::io_uring_sqe_set_data(sqe, static_cast<completion *>(this));
+    track(*m_ring, handle);
+}
+
+inline auto timeout_awaiter::await_resume() const noexcept -> std::expected<bool, std::error_code> {
+    if (m_result == -ETIME)
+        return true;
+    if (m_result < 0)
+        return std::unexpected{std::error_code{-m_result, std::system_category()}};
+    return false;
+}
+
+inline auto timeout(ring &owner, std::chrono::nanoseconds duration,
+                    unsigned count) -> timeout_awaiter {
+    return {owner, duration, count};
+}
+
 } // namespace llco::io

@@ -19,7 +19,12 @@ namespace llco::io {
 // One in-flight kernel op; it lives in the awaiting frame until reap() hands it a result.
 class [[LLCO_AWAIT_HINT]] rw_awaiter : public completion {
   public:
-    enum class Kind : std::uint8_t { Read, Write, Recv, Send };
+    enum class Kind : std::uint8_t {
+        Read,
+        Write,
+        Recv,
+        Send
+    };
 
   private:
     ring         *m_ring;
@@ -102,11 +107,32 @@ class [[LLCO_AWAIT_HINT]] cancel_awaiter : public completion {
     auto await_resume() const noexcept -> std::expected<bool, std::error_code>;
 };
 
+// One timer; the deadline lives in the awaiter, so no caller object has to outlive the op.
+class [[LLCO_AWAIT_HINT]] timeout_awaiter : public completion {
+  private:
+    ring             *m_ring;
+    __kernel_timespec m_deadline;
+    unsigned          m_count;
+
+  public:
+    timeout_awaiter(ring &owner, std::chrono::nanoseconds duration, unsigned count) noexcept;
+    CLASS_NO_COPY_MOVE(timeout_awaiter);
+
+    auto await_ready() const noexcept -> bool;
+
+    // Prepares the timer; the loop submits it.
+    void await_suspend(std::coroutine_handle<> handle);
+
+    // True when the deadline passed, false when count completions arrived first.
+    auto await_resume() const noexcept -> std::expected<bool, std::error_code>;
+};
+
 // Reads into buffer; it must be co_awaited on the ring's owner thread.
 auto read(ring &owner, int fd, std::span<std::byte> buffer, std::uint64_t offset = 0) -> rw_awaiter;
 
 // Writes from buffer to a file or pipe. On a socket use send: this one can raise SIGPIPE.
-auto write(ring &owner, int fd, std::span<std::byte> buffer, std::uint64_t offset = 0) -> rw_awaiter;
+auto write(ring &owner, int fd, std::span<std::byte> buffer,
+           std::uint64_t offset = 0) -> rw_awaiter;
 
 // Reads from a socket; a closed peer reads as zero bytes, not as an error.
 auto recv(ring &owner, int fd, std::span<std::byte> buffer) -> rw_awaiter;
@@ -128,6 +154,9 @@ auto connect(ring &owner, int fd, const ::sockaddr_in &address) -> connect_await
 
 // Cancels every running op on fd; each cancelled op completes with ECANCELED.
 auto cancel(ring &owner, int fd) -> cancel_awaiter;
+
+// Waits until duration passes, or until count completions land on this ring.
+auto timeout(ring &owner, std::chrono::nanoseconds duration, unsigned count = 0) -> timeout_awaiter;
 
 // Deadline in the form a timeout op expects; it must outlive the op.
 inline auto to_kernel_time(std::chrono::nanoseconds timeout) noexcept -> __kernel_timespec;

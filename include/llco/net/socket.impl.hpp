@@ -12,9 +12,11 @@
 namespace llco::net {
 
 inline auto loopback(std::uint16_t port) -> ::sockaddr_in {
-    return ::sockaddr_in{.sin_family = AF_INET,
-                         .sin_port   = htons(port),
-                         .sin_addr   = {.s_addr = htonl(INADDR_LOOPBACK)}};
+    return ::sockaddr_in{
+        .sin_family = AF_INET,
+        .sin_port   = htons(port),
+        .sin_addr   = {.s_addr = htonl(INADDR_LOOPBACK)},
+    };
 }
 
 inline auto tcp_socket() -> int {
@@ -34,7 +36,7 @@ inline auto local_port(int fd) -> std::uint16_t {
 }
 
 inline auto listen_tcp(std::uint16_t port) -> int {
-    const int fd = tcp_socket();
+    const int fd    = tcp_socket();
     const int reuse = 1;
     if (::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof reuse) != 0) {
         ::close(fd);
@@ -111,7 +113,8 @@ inline auto listener::accepting::await_resume() -> std::expected<connection, std
 inline listener::listener(std::uint16_t port)
     : m_ring{&scheduler::engine_at(0).ring()}, m_fd{listen_tcp(port)} {}
 
-inline listener::listener(io::ring &ring, std::uint16_t port) : m_ring{&ring}, m_fd{listen_tcp(port)} {}
+inline listener::listener(io::ring &ring, std::uint16_t port)
+    : m_ring{&ring}, m_fd{listen_tcp(port)} {}
 
 inline listener::~listener() {
     if (m_fd >= 0)

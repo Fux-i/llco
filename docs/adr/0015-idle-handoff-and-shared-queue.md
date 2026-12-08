@@ -41,4 +41,4 @@ scheduler::set_exception_handler(my_handler); // my_handler must not throw
 - 每轮最多一个共享任务限制了该阶段的工作量，但不保证不饿死：本地 drain 可以被持续补充，CQ reap 也可持续执行，用户代码还可能阻塞线程。
 - 连接在目标 engine 首次执行后构造 `net::connection` 并绑定 ring，此后不能随意跨线程。未启动任务也可能捕获 ring 相关对象，此类任务必须用 `submit_at` / `run_at` 提交到所属 engine。
 - 已有 `resume_on` 和 event 满载内联回退保留；event 在目标本地队列满时可能在 `set()` 调用线程执行用户代码。上述放置规则没有提供任意恢复路径的跨线程亲和保证。
-- 本地队列仍有空位时，`submit` 也可能因共享队列满而拒绝。这是有界共享积压的预期语义；性能和公平性只能在明确的负载条件下测量。
+- 本地队列仍有空位时，`submit` 也可能因共享队列满而拒绝。这是有界共享积压的预期语义；[新旧调度 A/B 实测](../bench-scheduler.md)记录了异构任务的收益、空任务的开销，以及共享队列满时的接收数。

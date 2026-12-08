@@ -36,6 +36,10 @@
 
 性能基线：微基准与网络 echo 两组对照（epoll / raw io_uring / llco），采集命令、机器条件、指标口径与八条失真点。数字只用于同机对比，不是可引用的绝对性能。
 
+## [bench-scheduler.md](bench-scheduler.md)
+
+edi 裸机上的新旧调度对照：空闲直投与共享队列、轮转基线、固定计算量、竞争与过载，附原始数据口径和复现脚本。
+
 ## [examples/README.md](../examples/README.md)
 
 示例导航：七个示例各自演示什么、用到哪些 API、在 trace 里该看哪条轨道。

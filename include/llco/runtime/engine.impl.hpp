@@ -66,8 +66,9 @@ inline engine::~engine() {
     stop();
 }
 
-inline void engine::start(std::optional<unsigned> cpu) {
-    m_cpu = cpu;
+inline void engine::start(std::optional<unsigned> cpu, queue<handle_type> *shared) {
+    m_cpu    = cpu;
+    m_shared = shared;
     if (!m_ring)
         m_ring.emplace();
     m_event_fd = ::eventfd(0, EFD_CLOEXEC);
@@ -133,12 +134,24 @@ inline void engine::set_lane(std::string_view lane) {
 #endif
 
 inline void engine::notify() noexcept {
+    (void)try_wake();
+}
+
+inline auto engine::try_wake() noexcept -> bool {
     const int fd = m_event_fd.load(std::memory_order_relaxed);
     if (fd < 0)
-        return;
-    // A running loop will see the work itself; only a blocked one needs the ring.
-    if (!m_idle.exchange(false, std::memory_order_seq_cst))
-        return;
+        return false;
+    // Pairs with the sleep-side fence even when the relaxed check skips the exchange.
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    if (!m_idle.load(std::memory_order_relaxed) ||
+        !m_idle.exchange(false, std::memory_order_seq_cst))
+        return false;
+    signal();
+    return true;
+}
+
+inline void engine::signal() noexcept {
+    const int fd = m_event_fd.load(std::memory_order_relaxed);
     m_wakeups.fetch_add(1, std::memory_order_relaxed);
     const std::uint64_t one = 1;
     [[maybe_unused]]
@@ -171,6 +184,7 @@ inline void engine::loop(const std::stop_token &token) {
     for (;;) {
         ++m_loops;
         (void)drain();
+        run_shared();
         ring().submit(); // one enter per batch; nothing pending costs no syscall
         {
 #if LLCO_TRACE
@@ -181,7 +195,7 @@ inline void engine::loop(const std::stop_token &token) {
         }
         // Stop only once the kernel holds nothing of ours: the ops were submitted by this
         // thread, and it gets them cancelled the moment it exits.
-        if (token.stop_requested() && m_queue.empty() && ring().running_io() == 0)
+        if (token.stop_requested() && m_queue.empty() && shared_empty() && ring().running_io() == 0)
             return;
         if (m_before_idle)
             m_before_idle();
@@ -189,12 +203,37 @@ inline void engine::loop(const std::stop_token &token) {
         // in the queue, and one that lands after it wakes the loop. Reversing these two is a
         // lost wakeup. The stop token needs the same look: its callback went through the idle
         // check too and may have decided not to wake the loop, which then sleeps forever.
-        m_idle.store(true, std::memory_order_seq_cst);
-        if (m_queue.empty() && ring().pending() == 0 && ring().sq_pending() == 0 &&
-            !token.stop_requested())
+        m_idle.store(true, std::memory_order_relaxed);
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        if (m_queue.empty() && shared_empty() && ring().pending() == 0 &&
+            ring().sq_pending() == 0 && !token.stop_requested())
             wait();
         m_idle.store(false, std::memory_order_relaxed);
     }
+}
+
+inline auto engine::shared_empty() const noexcept -> bool {
+    return m_shared == nullptr || m_shared->empty();
+}
+
+inline void engine::run_shared() {
+    handle_type handle;
+    if (m_shared == nullptr || !m_shared->try_pop(handle))
+        return;
+#if LLCO_TRACE
+    const trace::scope slice{"resume"};
+#endif
+    handle.resume();
+}
+
+inline auto engine::try_add_if_idle(handle_type handle) noexcept -> bool {
+    if (!m_idle.load(std::memory_order_relaxed) ||
+        !m_idle.exchange(false, std::memory_order_seq_cst))
+        return false;
+    const bool accepted = m_queue.try_push(handle);
+    // Claiming idle also claims the notification, even if another producer filled the queue.
+    signal();
+    return accepted;
 }
 
 inline auto engine::try_add(handle_type handle) noexcept -> bool {

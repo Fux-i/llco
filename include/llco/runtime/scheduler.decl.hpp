@@ -12,10 +12,12 @@
 
 namespace llco {
 
-// The process-wide scheduler: N engines and the round-robin placement policy (ADR-0010).
+// The process-wide scheduler: idle handoff and shared pending tasks (ADR-0015).
 // Nothing runs until init() or the first use of a never-initialized scheduler.
 class scheduler {
   private:
+    queue<engine::handle_type>           m_shared;
+    engine::exception_handler            m_exception_handler = default_exception_handler;
     std::vector<std::unique_ptr<engine>> m_engines;
     std::atomic<unsigned>                m_next{0};
     std::atomic<bool>                    m_running{false};
@@ -45,18 +47,27 @@ class scheduler {
     // The engines stay readable for their counters until the next init().
     static void stop();
 
+    // Shared handles awaiting first execution; excludes local queues and suspended tasks.
+    static auto pending() -> unsigned;
+
+    // Replaces the handler for submit(); only change it when no submitted tasks remain.
+    // Starts a never-initialized pool first; init() restores the default handler.
+    // The handler must not throw.
+    static void set_exception_handler(engine::exception_handler handler);
+
     // engines in the pool; also after stop()
     static auto size() -> unsigned;
 
     // index must be below size(); tests and demos reach the rings here
     static auto engine_at(unsigned index) -> engine &;
 
-    // picks an engine and hands the frame over; false when stopped or every queue is full
+    // Hands a fresh task to an idle engine, or queues it for the next available engine.
+    // False when stopped or the shared queue is full; rejected frames are destroyed.
     template <typename T>
     [[LLCO_DISCARD_HINT]]
     static auto submit(task<T> &&t) -> bool;
 
-    // pins the frame to one engine, without the round-robin lap; false when stopped or that
+    // pins the frame to one engine, without shared fallback; false when stopped or that
     // engine is full, so index must be below size()
     template <typename T>
     [[LLCO_DISCARD_HINT]]

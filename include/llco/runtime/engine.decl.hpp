@@ -28,6 +28,7 @@ inline void default_exception_handler(std::exception_ptr e);
 class engine {
   private:
     queue<std::coroutine_handle<>>          m_queue;
+    queue<std::coroutine_handle<>>         *m_shared{};
     std::function<void(std::exception_ptr)> m_exception_handler = default_exception_handler;
     std::size_t                             m_loops{};
     std::atomic<std::size_t>                m_wakeups;
@@ -42,6 +43,9 @@ class engine {
 #endif
 
     void notify() noexcept;
+    void signal() noexcept;
+    auto shared_empty() const noexcept -> bool;
+    void run_shared();
     void wait() noexcept;
     void loop(const std::stop_token &token);
 
@@ -51,7 +55,9 @@ class engine {
     // runs a loop thread; the engine stays manual until then. cpu pins that thread to one core,
     // which isolated cores need because they get no load balancing; a cpu the kernel rejects
     // (outside the cgroup cpuset) is ignored and the thread runs unpinned.
-    void start(std::optional<unsigned> cpu = std::nullopt);
+    // shared must outlive this engine; only the loop consumes it.
+    void start(std::optional<unsigned>         cpu    = std::nullopt,
+               queue<std::coroutine_handle<>> *shared = nullptr);
 
     // stops the loop thread: it runs what was queued and waits for the ops the kernel still
     // holds before returning
@@ -84,6 +90,12 @@ class engine {
 
     using handle_type       = std::coroutine_handle<>;
     using exception_handler = promise_base::exception_handler;
+
+    // Wakes an idle loop; false means no notification was needed.
+    auto try_wake() noexcept -> bool;
+
+    // Claims an idle loop and posts a handle; false leaves ownership with the caller.
+    auto try_add_if_idle(handle_type handle) noexcept -> bool;
 
     // false when full (ADR-0004)
     [[LLCO_DISCARD_HINT]]

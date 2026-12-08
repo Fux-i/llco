@@ -43,9 +43,11 @@ task<> hold(std::atomic<unsigned> *started, std::atomic<bool> *released) {
 }
 
 // Waits until the pinned engine thread is spinning inside hold().
-void wait_for_holds(std::atomic<unsigned> *started, unsigned count) {
-    while (started->load() < count)
+auto wait_for_holds(std::atomic<unsigned> *started, unsigned count) -> bool {
+    const auto end = std::chrono::steady_clock::now() + 1s;
+    while (started->load() < count && std::chrono::steady_clock::now() < end)
         std::this_thread::sleep_for(POLL);
+    return started->load() == count;
 }
 
 // Fills one engine to capacity; the caller owns the frames.
@@ -80,17 +82,17 @@ TEST(run_at, throws_when_the_pinned_engine_is_full) {
     std::atomic<int>                     done{0};
     std::vector<std::coroutine_handle<>> frames;
 
-    ASSERT_TRUE(scheduler::engine_at(0).spawn(hold(&started, &released)));
-    wait_for_holds(&started, 1);
-    ASSERT_TRUE(fill(scheduler::engine_at(0), frames)) << "engine 0 did not accept a full queue";
+    EXPECT_TRUE(scheduler::engine_at(0).spawn(hold(&started, &released)));
+    EXPECT_TRUE(wait_for_holds(&started, 1));
+    EXPECT_TRUE(fill(scheduler::engine_at(0), frames)) << "engine 0 did not accept a full queue";
 
     EXPECT_THROW(run_at(0, touch(&done)), std::runtime_error)
         << "pin must not fall back to another engine";
-    ASSERT_TRUE(scheduler::submit(touch(&done))) << "round robin still has engine 1 to fall back on";
+    EXPECT_TRUE(scheduler::submit(touch(&done))) << "unpinned work must still be accepted";
 
     released.store(true);
     scheduler::stop();
-    EXPECT_EQ(done.load(), 1) << "only the round-robin task should have run";
+    EXPECT_EQ(done.load(), 1) << "only the unpinned task should have run";
 
     for (auto frame : frames)
         frame.destroy();

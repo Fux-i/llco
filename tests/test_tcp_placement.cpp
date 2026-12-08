@@ -38,17 +38,22 @@ auto wait_until(Predicate done) -> bool {
     return done();
 }
 
-// Records the engine it first ran on, then echoes one message back.
+// Echoes one message and checks that I/O stays on the initial engine.
 task<> echo_counted(int fd, std::vector<std::atomic<unsigned>> *landed) {
+    auto *const initial_engine = current_engine();
     for (unsigned i = 0; i < scheduler::size(); ++i)
         if (&scheduler::engine_at(i) == current_engine())
             (*landed)[i].fetch_add(1);
     net::connection         conn{fd};
     std::array<char, CHUNK> buffer{};
     const auto              got = co_await conn.recv(buffer);
+    EXPECT_EQ(current_engine(), initial_engine);
+    EXPECT_TRUE(got);
     if (!got)
         co_return;
-    (void)co_await conn.send(std::string_view{buffer.data(), *got});
+    const auto sent = co_await conn.send(std::string_view{buffer.data(), *got});
+    EXPECT_TRUE(sent);
+    EXPECT_EQ(current_engine(), initial_engine);
 }
 
 // Accepts until stopped or cancelled; each connection is placed by the scheduler.
@@ -73,8 +78,7 @@ task<> stop_accept(net::listener *listener) {
     (void)co_await listener->cancel();
 }
 
-// One task, sequential connects: only the acceptor calls submit, so the serve
-// tasks take consecutive placement slots.
+// Connects sequentially and checks each echoed payload.
 task<> drive_clients(std::uint16_t port, unsigned count, std::atomic<unsigned> *echoed) {
     for (unsigned i = 0; i < count; ++i) {
         net::connection conn{net::tcp_socket()};
@@ -93,7 +97,7 @@ task<> drive_clients(std::uint16_t port, unsigned count, std::atomic<unsigned> *
 
 } // namespace
 
-TEST(tcp, scheduler_places_connections_round_robin) {
+TEST(tcp, scheduler_keeps_connection_io_on_its_initial_engine) {
     scheduler::init(ENGINES);
     net::listener                      listener{0};
     std::vector<std::atomic<unsigned>> landed(ENGINES);
@@ -101,17 +105,19 @@ TEST(tcp, scheduler_places_connections_round_robin) {
     std::atomic<unsigned>              echoed{0};
 
     run_at(0, accept_loop(&listener, &stop, &landed));
-    ASSERT_TRUE(scheduler::submit(drive_clients(listener.port(), ENGINES, &echoed)));
+    EXPECT_TRUE(scheduler::submit(drive_clients(listener.port(), ENGINES, &echoed)));
 
-    ASSERT_TRUE(wait_until([&] { return echoed.load() == ENGINES; }))
+    EXPECT_TRUE(wait_until([&] { return echoed.load() == ENGINES; }))
         << "the echoes never came back";
 
     stop.store(true);
     sync_run_at(0, stop_accept(&listener));
     scheduler::stop();
 
-    for (unsigned i = 0; i < ENGINES; ++i)
-        EXPECT_EQ(landed[i].load(), 1U) << "engine " << i << " got the wrong share";
+    unsigned total = 0;
+    for (const auto &count : landed)
+        total += count.load();
+    EXPECT_EQ(total, ENGINES);
 }
 
 TEST(tcp, stop_cancels_the_pending_accept) {
@@ -121,7 +127,7 @@ TEST(tcp, stop_cancels_the_pending_accept) {
     std::atomic<bool>                  stop{false};
 
     run_at(0, accept_loop(&listener, &stop, &landed));
-    ASSERT_TRUE(wait_until([&] { return scheduler::engine_at(0).ring().running_io() == 1; }))
+    EXPECT_TRUE(wait_until([&] { return scheduler::engine_at(0).ring().running_io() == 1; }))
         << "the accept was never submitted";
 
     stop.store(true);

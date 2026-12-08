@@ -7,6 +7,7 @@
 #include <atomic>
 #include <chrono>
 #include <coroutine>
+#include <memory>
 #include <stdexcept>
 #include <thread>
 #include <vector>
@@ -27,6 +28,12 @@ task<> touch(std::atomic<int> *done) {
     co_return;
 }
 
+// Keeps a lifetime marker in the frame even before the task first resumes.
+task<> touch_owned(std::shared_ptr<int>, std::atomic<int> *done) {
+    ++*done;
+    co_return;
+}
+
 // Pins an engine thread inside the loop until released, so its queue cannot drain.
 task<> hold(std::atomic<unsigned> *started, std::atomic<bool> *released) {
     started->fetch_add(1);
@@ -36,9 +43,11 @@ task<> hold(std::atomic<unsigned> *started, std::atomic<bool> *released) {
 }
 
 // Waits until every pinned engine thread is spinning inside hold().
-void wait_for_holds(std::atomic<unsigned> *started, unsigned count) {
-    while (started->load() < count)
+auto wait_for_holds(std::atomic<unsigned> *started, unsigned count) -> bool {
+    const auto end = std::chrono::steady_clock::now() + 1s;
+    while (started->load() < count && std::chrono::steady_clock::now() < end)
         std::this_thread::sleep_for(POLL);
+    return started->load() == count;
 }
 
 // Fills one engine to capacity; the caller owns the frames.
@@ -52,9 +61,17 @@ auto fill(engine &e, std::vector<std::coroutine_handle<>> &frames) -> bool {
     return true;
 }
 
+// Fills the shared queue while every engine is held inside user code.
+auto fill_shared() -> bool {
+    for (unsigned i = 0; i < QUEUE_CAPACITY; ++i)
+        if (!scheduler::submit(noop()))
+            return false;
+    return true;
+}
+
 } // namespace
 
-TEST(scheduler, round_robin_distributes) {
+TEST(scheduler, busy_engines_leave_work_in_shared_queue) {
     constexpr unsigned count = 4;
     constexpr unsigned batch = 8;
 
@@ -64,19 +81,20 @@ TEST(scheduler, round_robin_distributes) {
     std::atomic<int>      done{0};
 
     for (unsigned i = 0; i < count; ++i)
-        ASSERT_TRUE(scheduler::engine_at(i).spawn(hold(&started, &released)));
-    wait_for_holds(&started, count);
+        EXPECT_TRUE(scheduler::engine_at(i).spawn(hold(&started, &released)));
+    EXPECT_TRUE(wait_for_holds(&started, count));
 
     for (unsigned i = 0; i < batch; ++i)
-        ASSERT_TRUE(scheduler::submit(touch(&done)));
+        EXPECT_TRUE(scheduler::submit(touch(&done)));
 
+    EXPECT_EQ(scheduler::pending(), batch);
     for (unsigned i = 0; i < count; ++i)
-        EXPECT_EQ(scheduler::engine_at(i).load(), batch / count)
-            << "engine " << i << " got the wrong share";
+        EXPECT_EQ(scheduler::engine_at(i).load(), 0U);
 
     released.store(true);
     scheduler::stop();
     EXPECT_EQ(done.load(), static_cast<int>(batch));
+    EXPECT_EQ(scheduler::pending(), 0U);
 }
 
 TEST(scheduler, run_submits_every_task) {
@@ -90,27 +108,30 @@ TEST(scheduler, run_submits_every_task) {
 
 TEST(scheduler, run_throws_when_full) {
     scheduler::init(1);
-    std::atomic<unsigned>                started{0};
-    std::atomic<bool>                    released{false};
-    std::atomic<int>                     done{0};
-    std::vector<std::coroutine_handle<>> frames;
+    std::atomic<unsigned> started{0};
+    std::atomic<bool>     released{false};
+    std::atomic<int>      done{0};
 
-    ASSERT_TRUE(scheduler::engine_at(0).spawn(hold(&started, &released)));
-    wait_for_holds(&started, 1);
-    ASSERT_TRUE(fill(scheduler::engine_at(0), frames));
+    EXPECT_TRUE(scheduler::engine_at(0).spawn(hold(&started, &released)));
+    EXPECT_TRUE(wait_for_holds(&started, 1));
+    EXPECT_TRUE(fill_shared());
+    EXPECT_EQ(scheduler::pending(), QUEUE_CAPACITY);
 
-    EXPECT_THROW(llco::run(touch(&done)), std::runtime_error)
+    auto                     owner = std::make_shared<int>();
+    const std::weak_ptr<int> lifetime{owner};
+    EXPECT_THROW(llco::run(touch_owned(std::move(owner), &done)), std::runtime_error)
         << "a full scheduler must not swallow the task";
+    EXPECT_TRUE(lifetime.expired()) << "the rejected frame was not destroyed";
+    EXPECT_EQ(scheduler::pending(), QUEUE_CAPACITY);
+    EXPECT_EQ(scheduler::engine_at(0).load(), 0U) << "full shared queue must not fall back locally";
 
     released.store(true);
     scheduler::stop();
     EXPECT_EQ(done.load(), 0);
-
-    for (auto frame : frames)
-        frame.destroy();
+    EXPECT_EQ(scheduler::pending(), 0U);
 }
 
-TEST(scheduler, retries_on_full_engine) {
+TEST(scheduler, full_busy_engine_does_not_block_shared_submit) {
     scheduler::init(2);
     std::atomic<unsigned>                started{0};
     std::atomic<bool>                    released{false};
@@ -118,15 +139,15 @@ TEST(scheduler, retries_on_full_engine) {
     std::vector<std::coroutine_handle<>> frames;
 
     for (unsigned i = 0; i < 2; ++i)
-        ASSERT_TRUE(scheduler::engine_at(i).spawn(hold(&started, &released)));
-    wait_for_holds(&started, 2);
+        EXPECT_TRUE(scheduler::engine_at(i).spawn(hold(&started, &released)));
+    EXPECT_TRUE(wait_for_holds(&started, 2));
 
-    ASSERT_TRUE(fill(scheduler::engine_at(0), frames)) << "engine 0 did not accept a full queue";
+    EXPECT_TRUE(fill(scheduler::engine_at(0), frames)) << "engine 0 did not accept a full queue";
 
-    // Round robin starts at engine 0, which is full: the frame must move on to engine 1.
-    ASSERT_TRUE(scheduler::submit(touch(&done)));
-    EXPECT_EQ(scheduler::engine_at(0).load(), QUEUE_CAPACITY) << "the full engine kept the frame";
-    EXPECT_EQ(scheduler::engine_at(1).load(), 1U) << "the frame did not reach the second engine";
+    EXPECT_TRUE(scheduler::submit(touch(&done)));
+    EXPECT_EQ(scheduler::pending(), 1U);
+    EXPECT_EQ(scheduler::engine_at(0).load(), QUEUE_CAPACITY);
+    EXPECT_EQ(scheduler::engine_at(1).load(), 0U);
 
     released.store(true);
     scheduler::stop();
@@ -136,25 +157,33 @@ TEST(scheduler, retries_on_full_engine) {
         frame.destroy();
 }
 
-TEST(scheduler, submit_returns_false_when_all_full) {
-    scheduler::init(1);
-    std::atomic<unsigned>                started{0};
-    std::atomic<bool>                    released{false};
-    std::atomic<int>                     done{0};
-    std::vector<std::coroutine_handle<>> frames;
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): gtest expands each assertion.
+TEST(scheduler, submit_returns_false_when_shared_queue_is_full) {
+    scheduler::init(2);
+    std::atomic<unsigned> started{0};
+    std::atomic<bool>     released{false};
+    std::atomic<int>      done{0};
 
-    ASSERT_TRUE(scheduler::engine_at(0).spawn(hold(&started, &released)));
-    wait_for_holds(&started, 1);
-    ASSERT_TRUE(fill(scheduler::engine_at(0), frames));
+    for (unsigned i = 0; i < 2; ++i)
+        EXPECT_TRUE(scheduler::engine_at(i).spawn(hold(&started, &released)));
+    EXPECT_TRUE(wait_for_holds(&started, 2));
+    EXPECT_TRUE(fill_shared());
+    EXPECT_EQ(scheduler::pending(), QUEUE_CAPACITY);
 
-    EXPECT_FALSE(scheduler::submit(touch(&done))) << "a full scheduler must reject the task";
+    auto                     owner = std::make_shared<int>();
+    const std::weak_ptr<int> lifetime{owner};
+    EXPECT_FALSE(scheduler::submit(touch_owned(std::move(owner), &done)))
+        << "a full scheduler must reject the task";
+    EXPECT_TRUE(lifetime.expired()) << "the rejected frame was not destroyed";
+    EXPECT_EQ(scheduler::pending(), QUEUE_CAPACITY);
+    for (unsigned i = 0; i < 2; ++i)
+        EXPECT_EQ(scheduler::engine_at(i).load(), 0U)
+            << "full shared queue must not fall back locally";
 
     released.store(true);
     scheduler::stop();
     EXPECT_EQ(done.load(), 0);
-
-    for (auto frame : frames)
-        frame.destroy();
+    EXPECT_EQ(scheduler::pending(), 0U);
 }
 
 TEST(scheduler, submit_is_rejected_after_stop) {

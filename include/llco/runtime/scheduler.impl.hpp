@@ -22,15 +22,17 @@ inline void scheduler::start(unsigned count, std::span<const unsigned> cpus) {
     if (count == 0)
         count = 1;
     m_engines.clear();
-    m_next    = 0;
-    m_running = true;
+    m_exception_handler = default_exception_handler;
+    m_next              = 0;
+    m_running           = true;
     m_engines.reserve(count);
     for (unsigned i = 0; i < count; ++i) {
         m_engines.push_back(std::make_unique<engine>());
 #if LLCO_TRACE
         m_engines.back()->set_lane("engine-" + std::to_string(i));
 #endif
-        m_engines.back()->start(cpus.empty() ? std::nullopt : std::optional{cpus[i % cpus.size()]});
+        m_engines.back()->start(cpus.empty() ? std::nullopt : std::optional{cpus[i % cpus.size()]},
+                                &m_shared);
     }
 }
 
@@ -38,6 +40,8 @@ inline void scheduler::halt() {
     // stop() on a scheduler nobody started must not be undone by a later lazy start
     m_started.store(true, std::memory_order_release);
     m_running = false;
+    for (auto &e : m_engines)
+        e->request_stop();
     for (auto &e : m_engines)
         e->stop();
 }
@@ -54,6 +58,16 @@ inline void scheduler::init(unsigned count, std::span<const unsigned> cpus) {
 
 inline void scheduler::stop() {
     instance().halt();
+}
+
+inline auto scheduler::pending() -> unsigned {
+    return instance().m_shared.size();
+}
+
+inline void scheduler::set_exception_handler(engine::exception_handler handler) {
+    auto &s = instance();
+    s.ensure_started();
+    s.m_exception_handler = std::move(handler);
 }
 
 inline auto scheduler::size() -> unsigned {
@@ -80,13 +94,20 @@ auto scheduler::submit(task<T> &&t) -> bool {
     const auto count  = static_cast<unsigned>(s.m_engines.size());
     auto       handle = t.release();
     const auto first  = s.m_next.fetch_add(1, std::memory_order_relaxed) % count;
-    // One frame, one lap: a full engine passes it on (ADR-0004).
+    handle.promise().set_detached(s.m_exception_handler);
     for (unsigned lap = 0; lap < count; ++lap) {
-        if (s.m_engines[(first + lap) % count]->try_adopt(handle))
+        if (s.m_engines[(first + lap) % count]->try_add_if_idle(handle))
             return true;
     }
-    handle.destroy();
-    return false;
+    if (!s.m_shared.try_push(handle)) {
+        handle.destroy();
+        return false;
+    }
+    for (unsigned lap = 0; lap < count; ++lap) {
+        if (s.m_engines[(first + lap) % count]->try_wake())
+            break;
+    }
+    return true;
 }
 
 template <typename T>

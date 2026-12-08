@@ -24,7 +24,7 @@ task<> child(int id, std::array<int, CHILDREN> *results, latch *done) {
 
 task<> parent(std::array<int, CHILDREN> *results, latch *done) {
     for (int id = 0; id < CHILDREN; ++id)
-        run(child(id, results, done)); // each child lands on the next engine
+        run(child(id, results, done)); // idle handoff, or shared queue when busy
     co_await done->wait();             // when_all: the latch counts every child down
     co_return;
 }

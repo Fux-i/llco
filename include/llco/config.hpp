@@ -7,7 +7,7 @@
 
 namespace llco {
 
-// Default capacity of an engine's handle queue.
+// Capacity of each local handle queue and the scheduler shared queue.
 inline constexpr unsigned QUEUE_CAPACITY = 8192;
 
 // Entries in an engine's ring; a full SQ is flushed on demand, so this only sizes the batch.

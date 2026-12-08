@@ -1,6 +1,8 @@
 # scheduler 是进程内单例
 
 > 修订（ADR-0012）：公开面另有 `submit_at(index, task)`，配合自由函数 `run_at` / `sync_run_at` 把放置钉在一个 engine 上。
+>
+> 修订（[ADR-0015](0015-idle-handoff-and-shared-queue.md)）：新增共享队列积压采样 `pending()` 与 `set_exception_handler(...)`；`submit` 统一使用 scheduler handler，`submit_at` / `spawn` 仍用 engine handler。只有没有其管理的任务存活时才能修改 scheduler handler，`init` 恢复 default，`stop` 保留设置。
 
 推翻 [ADR-0002](0002-scheduler-is-an-instance.md)。scheduler 不再由使用者构造，而是进程内唯一的懒构造单例，公开面全是静态函数：`init(n)` / `submit` / `stop` / `size` / `engine_at`，外加两个自由函数入口 `llco::run(...)` / `llco::sync_run(...)`。
 
@@ -12,8 +14,8 @@ ADR-0002 当初拒绝单例的理由是"测试需要同时存在两个互不干�
 
 - `scheduler::instance()` 是私有 Meyers 静态，**建池与实例化分离**：构造不启动任何 engine，`init(n)` 建 `n` 个；没写 `init()` 时由第一次 `submit` / `size()` / `engine_at()` 按 `hardware_concurrency()` 兜底（`std::call_once`，并发首次提交也只建一次池），所以不写 `init()` 也能直接 `submit`。
 - `init(n)` 幂等重建：先 `stop()` 旧池，再建 `n` 个 engine（`n == 0` 夹到 1）。**同一个 n 也重建**——这是测试的归零点，不能省。
-- `stop()` 让每个 engine 排空已入队任务后退出，但**保留 engine 对象**：`loop_count()`、`wakeup_count()`、`ring().running_io()` 在 stop 之后仍然可读（demo 打印统计、测试断言关停都依赖它）。之后 `submit` 返回 `false`，要靠 `init(n)` 恢复。
-- 析构 = `stop()`，所以 `main` 不需要写任何收尾。
+- `stop()` 先向全部 engine 请求停止，再逐个等待本地/共享队列为空及各自 I/O 归零；不保证任意 event 悬挂任务完成，但**保留 engine 对象**：`loop_count()`、`wakeup_count()`、`ring().running_io()` 在 stop 之后仍然可读（demo 打印统计、测试断言关停都依赖它）。之后 `submit` 返回 `false`，要靠 `init(n)` 恢复。
+- 析构调用 `stop()`；应用仍须先完成必要的任务同步与 I/O 取消，避免残留悬挂任务或无限等待。
 
 ## 2. 入口：run / sync_run
 
@@ -24,7 +26,7 @@ llco::sync_run(task_a(), task_b());                   // 提交并阻塞到全�
 llco::run(std::move(batch));                          // 容器里的任务，右值 range
 ```
 
-- 两个入口都接受任意 `task<T>` 并**丢弃返回值**：没有结果通道，也没有异常通道——任务抛异常走 engine 的 handler（默认终止），和 detached 任务一致。
+- 两个入口都接受任意 `task<T>` 并**丢弃返回值**：没有结果通道，也没有异常通道——任务抛异常走 scheduler 的 handler（默认终止），和 detached 任务一致。
 - `sync_run` 的等待单位是"这批任务全部结束"，不看子任务；提交被拒时同样抛 `std::runtime_error`。
 - 容器重载只收右值 range（`run(std::move(batch))`），`sync_run` 另要求 `sized_range`（提交前要定批次计数）；元素类型必须是 `task<T>`，用 `TaskBatch` / `SizedTaskBatch` concept 约束。
 - callable 重载用 `TaskMaker` concept（`concepts/task_maker.hpp`）约束：可调用且返回 `Task`，否则在重载决议阶段就报错，而不是掉进函数体。

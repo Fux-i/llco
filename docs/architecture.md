@@ -10,8 +10,8 @@ llco 是一个 C++23 协程编排框架：**task** 负责"怎么写"，**engine*
 
 - **易懂**：每一层都能单独读懂，engine 的核心循环不超过一屏，每个模块只有一个职责。
 - **易用**：写业务的人只写 `task<T>` 和 `co_await`，不需要知道队列、线程、唤醒的存在。
-- **高性能**：默认路径不加锁、不进内核；唤醒只花一次 `eventfd` 写；队列是无锁 MPMC。
-- **可替换**：队列、IO 后端都能换实现，且换实现不触碰上层；放置规则暂时硬编码在 scheduler 里（ADR-0005）。
+- **执行开销**：`co_await` 子任务直接传递控制权；队列是无锁 MPMC。跨线程投递可能写 eventfd，idle handoff 成功 claim 后无条件发送通知，性能需要按实际负载测量。
+- **可替换**：队列、IO 后端都能换实现，且换实现不触碰上层；放置规则直接写在 scheduler 里（[ADR-0015](adr/0015-idle-handoff-and-shared-queue.md)）。
 
 **非目标（明确不做）**
 
@@ -23,9 +23,11 @@ llco 是一个 C++23 协程编排框架：**task** 负责"怎么写"，**engine*
 
 ```mermaid
 flowchart TB
-  U["用户代码<br/>task&lt;T&gt; + co_await"] -->|"run / run_at / sync_run / submit / sync_wait"| S["scheduler 单例<br/>N 个 engine + 轮转放置"]
-  S -->|"try_add(handle)"| E["engine（单线程执行上下文）"]
-  E --> Q["queue<br/>atomic_queue2 适配层"]
+  U["用户代码<br/>task&lt;T&gt; + co_await"] -->|"run / run_at / sync_run / submit / sync_wait"| S["scheduler 单例<br/>N 个 engine + 共享队列"]
+  S -->|"try_add_if_idle(handle)"| E["engine（单线程执行上下文）"]
+  S -->|"未被 idle engine 接收"| SQ["有界共享队列"]
+  SQ -->|"每轮最多一个"| E
+  E --> Q["本地队列<br/>atomic_queue2 适配层"]
   E --> R["io_uring<br/>每 engine 一个，仅本线程使用"]
   R --> F["eventfd<br/>完成通知 + 跨线程唤醒（共用一个）"]
   E --> T["trace<br/>Chrome Trace JSON，默认关闭"]
@@ -33,9 +35,9 @@ flowchart TB
 
 **依赖方向是单向的**，这条规则决定模块怎么切：
 
-- `engine` 认识 queue、io_uring、trace 和 `task`（只为 `spawn`），**不认识** scheduler。
-- `scheduler` 认识 engine，**不认识** task 的内部。
-- `sync`（event / latch）认识 engine：挂起时记下 `current_engine()`，唤醒时 `try_add` 回那个 engine；不认识 scheduler。
+- `engine` 认识 queue、io_uring、trace 和 `task`（只为 `spawn`），**不认识** scheduler。`start(cpu, shared = nullptr)` 可选注入一个共享 `queue<handle>` 源，该源须比 engine 活得更久；不传时仍可独立使用。
+- `scheduler` 认识 engine，并在提交时把 detached 任务的异常处理绑定到相应 handler。
+- `sync`（event / latch）认识 engine：挂起时记下 `current_engine()`，唤醒时 `try_add` 回那个 engine；队列满仍回退内联，不认识 scheduler。
 - `task` 不认识 engine；唯一需要 engine 的地方是 `co_await resume_on(e)`，它只依赖一个最小概念（见下），不依赖 engine 类型。
 - `io_uring` 只在 engine 内部使用，不泄漏到 task 层。
 
@@ -54,13 +56,13 @@ concept Executor = requires(E& e, std::coroutine_handle<> h) {
 - **handle 是唯一的交换单位**：队列里只放 `std::coroutine_handle<>`（8 字节、可平凡拷贝）。awaiter 不放队列——它活在协程帧里，寿命与队列不一致。
 - **父协程**：一个协程结束后把控制权交回去的那个协程，也就是 `co_await` 它的那个协程。顶层任务没有父协程，控制权交回 `noop_coroutine`。
 - **`sync_wait` 是调用线程的阻塞点**：`promise_base` 存一个 `std::binary_semaphore *`，`final_awaiter::await_suspend` 里**先** `release()` 再处理 continuation / detached（否则帧可能先被销毁）；`sync_wait` 在调用线程上 `resume()` 启动 root，然后阻塞在 semaphore 上，所以任务中途 `resume_on` 到别的 engine 也能被正确唤醒。这与 engine 自己的 eventfd 阻塞点无关。
-- **scheduler 是进程内单例**（ADR-0010，推翻 ADR-0002）：`scheduler::init(n)` 建（或重建）N 个 engine；没 init 时由第一次 `submit` / `size()` / `engine_at()` 按 `hardware_concurrency()` 兜底建池，构造本身不启动线程。`stop()` 让每个 engine 排空已入队任务后退出，析构即 `stop()`。放置只有一个规则：`m_next.fetch_add(1) % n` 挑起点，满了就沿环交给下一个还有空位的 engine，整圈都满才销毁帧并返回 false（ADR-0004 / ADR-0005）。`engine_at(i)` 是测试与 demo 的入口。
+- **scheduler 是进程内单例**（ADR-0010，推翻 ADR-0002）：`scheduler::init(n)` 建（或重建）N 个 engine；没 init 时由第一次 `submit` / `size()` / `engine_at()` 按 `hardware_concurrency()` 兜底建池，构造本身不启动线程。`submit` 从轮转起点扫描 idle engine，未被接收的任务进入有界共享队列（[ADR-0015](adr/0015-idle-handoff-and-shared-queue.md)）。`engine_at(i)` 是测试与 demo 的入口。
 - **trace 是环境级的**：`llco::trace` 是命名空间而非对象（不做单例）；`trace::scope` 构造发 `B`、析构发 `E`，RAII 保证配对，只适合严格嵌套、不跨挂起的切片；跨挂起的长寿区间（连接生命期）用 `trace::async_scope`，发 Chrome 的 async `b`/`e` 对（`cat`+`id` 匹配），不受嵌套约束。每线程一条线程轨道（`thread_local` 缓冲 + 全局注册表，线程退出时搬进 `finished`），`trace::flush(path)` 写出 Chromium JSON 并排空。引擎埋点受 `LLCO_TRACE` 编译期开关控制，默认 0 时 `run_once()` 一行都不多。
 
 ## 一次任务的生命周期
 
 1. 用户写 `task<T>`（惰性，未开始）。`main` 通过 `scheduler::submit(std::move(t))`、`llco::run(...)`、`llco::run_at(i, ...)`（钉在 engine i 上，ADR-0012）或 `engine.spawn(std::move(t))` 交出所有权；或者在自己的协程里 `co_await` 一个子任务。
-2. 提交：`task::release()` 交出句柄 → 句柄进目标 engine 的队列 → 写 eventfd 唤醒 → 返回。
+2. 提交：`task::release()` 交出句柄 → `submit` 尝试 idle handoff，否则进入共享队列并尝试唤醒一个 idle engine；`submit_at` / `spawn` 进入指定 engine 的本地队列。
 3. engine 线程取出句柄 → `resume()` → 协程跑到第一个真正的挂起点。
 4. 协程里 `co_await` 子任务：**inline symmetric transfer**，同一个线程直接跑子协程，不入队（ADR-0001）。
 5. 需要换 engine / 换线程时：`co_await resume_on(other_engine)` → 自己的句柄入队（队列满则内联继续，ADR-0004）。
@@ -75,37 +77,39 @@ concept Executor = requires(E& e, std::coroutine_handle<> h) {
 
 ### 2. 阻塞点：每 engine 一个 ring + 一个共享 eventfd
 
-M5 阶段还没有 ring：`start()` 只建一个 eventfd，循环只阻塞在 `read(eventfd)` 上，`try_add` / `spawn` 成功后写这个 fd 把线程唤醒。M6 起每个 engine 建一个 io_uring 实例（只建一次、跨 `start`/`stop` 复用、只由本线程使用），用**普通** `io_uring_register_eventfd` 把该 engine 的 eventfd 绑进 ring，于是**完成通知和唤醒共用一个阻塞点**，不需要 epoll（ADR-0003）。唤醒之后依次执行 `drain() → submit() → reap()`：排空任务队列、把这一轮准备好的 SQE 一次交给内核、再排空 CQ ring；阻塞条件是"任务队列空、CQ 空、且 SQ 里没有未提交项"（`io_uring_sq_ready()`——此时阻塞就会让 op 滞留未提交）。一个 ring 只接受一个注册，所以 `stop()` 先 unregister 再 close fd。IO 的提交、完成与关停各只有一条路径（ADR-0006）。
+每个 engine 建一个 io_uring 实例（只建一次、跨 `start`/`stop` 复用、只由本线程使用），用普通 `io_uring_register_eventfd` 把该 engine 的 eventfd 绑进 ring，完成通知和跨线程唤醒共用 `read(eventfd)` 这一个阻塞点（ADR-0003）。每轮顺序是 **drain 本地队列 → 从共享队列最多取一个任务并 resume → submit SQ → reap CQ → 判断退出或 idle**。阻塞前须确认本地/共享队列与 CQ 都空、SQ 无未提交项且未收到 stop。manual engine 的 `run_once()` / `drain()` 只消费本地队列，不领取共享任务。一个 ring 只接受一个注册，所以 `stop()` 先 unregister 再 close fd（ADR-0006）。
 
-**只在 loop 真正阻塞时才写 eventfd**（M7）：`notify()` 里 `if (!m_idle.exchange(false)) return;`，loop 里先 `m_idle = true`、再看一眼队列与 CQ（只读，不运行任务），两处都空才 `read`——置位必须在复查之前，写反就是漏唤醒（窗口只有几条指令，压力测试未必复现）。`stop_requested()` 因此也要在置位之后再查一次，否则停机回调可能正好落在"查 stop"与"置位"之间而不发唤醒。内核 completion 直接写 fd、不经过这个标志，所以被内核完成通知唤醒后标志短暂仍是 true，此时到达的 push 会多发一次唤醒：多一次系统调用，无害。
+普通入队通知用 idle 状态合并唤醒。生产者先发布任务，执行 `seq_cst` fence，再检查/交换 idle；消费者先置 `idle = true`，执行 `seq_cst` fence，再复查本地/共享队列、CQ、SQ 和 stop。这两侧的 fence 防止双方都漏看对方的发布，不能只靠“先置 idle 再复查”的源码顺序。idle handoff 则先 claim idle，再尝试本地入队，并**无条件 `signal()`**：包括 claim 成功但本地入队失败的情况，因为 claim 已经清掉 idle，不能再依赖普通通知的 idle 检查。内核 completion 直接写 fd，可能造成额外通知；idle 表示循环准备睡眠，不表示没有 in-flight I/O。
 
 ### 3. 满载与背压
 
-队列有界。外部路径返回 false（scheduler 用 `try_adopt` 拿同一个句柄换 engine 重试）；`spawn` 转移所有权后无路可退，满载即销毁帧并返回 false，所以返回值必须检查；协程内部的 `resume_on` 无处返回失败，约定"`try_push` 失败则由当前线程内联继续"（ADR-0004）。不阻塞、不静默丢弃、不引入无界后备。
+本地队列与共享队列都使用 `QUEUE_CAPACITY = 8192`。`submit` 扫描一圈仍未被 idle engine 接收时只尝试共享队列；共享队列满则销毁帧并返回 false，**不再向 busy engine 的本地队列回退**。`spawn` / `submit_at` 本地队列满时也销毁帧并返回 false。`resume_on` 与 event 恢复的本地入队失败时保留现有内联回退（ADR-0004）。不阻塞，也不引入无界后备。
 
 ### 4. 所有权与异常
 
 - `task` 拥有帧，析构即 `destroy()`；`release()` 显式交出句柄。
 - `spawn` 之后所有权归 engine：帧在 `final_suspend` 处自毁（promise 的 detached 位）；engine 必须比它 spawn 出去的任务存活更久，manual engine 销毁前先排空队列。
-- 未捕获异常存在 promise 里，由 `co_await` 处 rethrow；detached 任务的异常交给 engine 的 exception handler，默认 `std::terminate`（宁可终止，不要静默）。
+- 未捕获异常存在 promise 里，由 `co_await` 处 rethrow。经 `submit` 交出的 detached 任务统一使用 scheduler 的 exception handler，idle 直投与共享领取一致；`submit_at` / `spawn` 仍使用目标 engine 的 handler。默认 handler 调用 `std::terminate`。
+- `scheduler::set_exception_handler(...)` 只能在没有其管理的任务存活时更改，handler 不得抛异常；`pending() == 0` 不能证明此条件。setter 会先初始化从未启动过的默认池，再设置 handler，因此首次直接调用 setter 后再 `submit` 会保留该设置。显式 `init` 排空旧池后仍重置为 default，`stop` 保留设置；采用显式初始化时按 `init` → 设置 handler → 提交任务调用（[示例](adr/0015-idle-handoff-and-shared-queue.md)）。
 
 ### 5. 关停顺序
 
-`request_stop()` → stop_callback 写 eventfd 唤醒 → 线程被唤醒 → 排空队列 → **等到 `running_io() == 0`** → 退出循环 → `join()` → **调用线程再 `drain()` 一次** → unregister eventfd → close fd。两处等待各有理由：
+`scheduler::stop()` 先对全部 engine 调用 `request_stop()`，再逐个调用 `stop()` / join。每个循环只有在 **本地队列为空、共享队列为空、自己的 `running_io() == 0`** 时才退出。随后调用线程继续处理该 engine 的本地残留和其 I/O，最后 unregister eventfd 并 close fd。
 
 - 循环自己的退出条件里带 `running_io() == 0`：**内核把 op 记在提交它的线程上**，提交线程一退出，还没完成的 op 就会以 `-ECANCELED` 回来（实测 `res=-125`；由仍然存活的线程提交则正常 `res=1`）。所以关停期间的排空必须在循环线程上完成，不能留给 join 之后的调用线程。
-- 最后那次 drain 仍不是冗余：循环可能在 stop 之前就越过了 drain，而之后又有 push 入队，只有停止方自己再排空一次才能保证"stop 返回时已入队的任务都跑过"；这些任务若准备了新 op，由调用线程提交并等回来，调用线程存活到最后。
+- join 后的本地 drain 保留用于处理循环退出检查之后到达的残留；它不领取共享任务，也不改变生命周期操作不得与外部 `submit` 并发的约定。
 
-析构 = `stop()`，所以 `~engine` 里不会再执行任务（那时异常处理函数指针已经指向正在析构的对象）。代价：优雅停机对自我续期的任务无界（被恢复的任务再准备新 op，`running_io` 不归零），强制切断要等取消机制。
+析构调用 `stop()`。这些条件不等同于“所有协程完成”：任意悬挂在 event 上、没有排队也没有 I/O 的任务不在等待条件内；一个 engine 也不等待其它 engine 的 in-flight 任务。应用须在关停前完成必要的同步和资源回收。自我续期的 I/O 可能让停机无界，未完成的 recv 需要先 cancel，timer 会等到到期。
 
-## scheduler：轮转放置与满载重试
+## scheduler：idle handoff 与有界共享队列
 
-- `scheduler::submit(task<T>&&)`：`release()` → 从游标起点沿环扫一圈 `try_adopt` → 有 engine 接受就返回 true；整圈都满、或 scheduler 已经 `stop()`，则 `destroy()` 帧并返回 false。放置只给起点，能不能落地由 `try_adopt` 决定（ADR-0005）。
-- `scheduler::submit_at(index, task<T>&&)`：只试指定那个 engine，满载也不换——`submit` 与它的差别就这一条（ADR-0012）。`llco::run_at` / `sync_run_at` 是它的公开入口，失败与 `run` 家族一样抛 `std::runtime_error`。
+- `scheduler::submit(task<T>&&)`：`release()` 并绑定 scheduler handler → 从 `m_next.fetch_add(1) % n` 起扫描一圈 `try_add_if_idle` → 接收则返回 true；否则放入共享队列并尝试唤醒一个 idle engine。共享队列满或 scheduler 已停止时销毁帧并返回 false（ADR-0015）。轮转只决定扫描起点，idle claim 是最佳努力，不保证严格 RR 或连接均分。
+- `scheduler::submit_at(index, task<T>&&)`：只进入指定 engine 的本地队列，使用该 engine 的异常 handler；不尝试 idle 扫描或共享队列。`llco::run_at` / `sync_run_at` 是其便利入口，提交失败时抛 `std::runtime_error`（ADR-0012）。
 - `llco::run(tasks...)` 是便利入口：任意多个 `task<T>` 一次提交，第一个装不下就抛 `std::runtime_error`（已接受的任务继续跑；被拒的帧按 ADR-0004 销毁，不回滚）。`sync_run(tasks...)` 提交后阻塞到这批任务全部结束，返回值与异常都不收集。
 - 单例与重建：`init(n)` 每次都换一套 engine（同 n 也重建），这是测试之间的归零点；`stop()` 保留 engine 对象，所以 `loop_count()` / `running_io()` 在关停后仍可读（ADR-0010）。
-- 满载重试**不用** `spawn`：`spawn` 失败即销毁帧，任务会丢失；`try_adopt` 失败时所有权仍在调用方，同一个句柄可以继续试下一个 engine（ADR-0004 已按此订正）。
-- `engine::load()` 是队列长度采样，只给测试与 demo 看积压，不参与放置。
+- 共享队列只放未启动任务。已经开始执行的任务不会自动迁移；显式 `resume_on` 与现有 awaiter 的恢复规则保持不变。即使任务尚未启动，只要捕获了 ring 相关对象，也必须用 `submit_at` / `run_at` 固定到所属 engine。
+- `engine::load()` 采样本地队列长度，`scheduler::pending()` 采样共享队列积压且不隐式启动池；两者都不表示 in-flight 任务或 I/O 数量，也不用于判断所有任务完成。
+- 每轮最多取一个共享任务，让完成一轮本地 drain 后有机会继续提交和 reap I/O；它不提供不饿死保证。本地 drain 可以因持续补充而不返回，CQ reap 也可能持续产生工作，阻塞的用户代码同样占住执行线程。
 - 跨 engine 继续执行仍走 M3 的 `resume_on`：目标 engine 只是另一个满足 `Executor` 的对象。trace 里每个 engine 线程把自己的线程轨道命名为 `engine-i`，继续执行表现为同一条 `resume` 切片出现在另一条线程轨道上；不做 flow 箭头，因为 `resume_on` 的 `await_suspend` 只拿到类型擦除的句柄，够不到 promise。
 - 线程轨道命名整段包在 `#if LLCO_TRACE` 里：默认构建没有 `m_lane` 成员、没有 `set_lane`、循环里也没有那一行。
 
@@ -113,7 +117,7 @@ M5 阶段还没有 ring：`start()` 只建一个 eventfd，循环只阻塞在 `r
 
 - **`event<T>` 是唯一的基元**：一次性、广播。`set` 之前 `wait` 挂起；`set` 之后所有等待者恢复，各自拿到一份值的拷贝。等待者是侵入式 `next` 栈上的节点，活在协程帧里，不额外分配。
 - **`latch` = 计数 + `event<void>`**：`count_down()` 归零时 `set()` 一次。
-- **唤醒后的恢复位置**：awaiter 在挂起时记下 `current_engine()`；`set()` 一律 `try_add` 回那个 engine（同 engine 也不内联，`set` 的栈上不跑用户代码），没有归属的协程（`sync_wait` 的 root、manual engine）才内联恢复。因此同步原语跨 engine 安全，代价是一次队列往返；队列满时按 ADR-0004 回退内联。
+- **唤醒后的恢复位置**：awaiter 在挂起时记下 `current_engine()`；`set()` 先尝试 `try_add` 回那个 engine，同 engine 也先入队。没有归属的协程（`sync_wait` 的 root、manual engine）或队列满时内联恢复。因此 `set()` 在回退路径可以执行用户代码，不能据此保证所有恢复都留在原线程；ring 相关对象仍要求在所属线程使用。
 - **`when_all` / `when_any` 不是组件，是组合写法**：
 
 ```cpp
@@ -145,9 +149,9 @@ const int winner = co_await first->wait();
 
 ### M13：连接由 scheduler 放置
 
-一个 listener 在 engine 0 上，acceptor 用 `listener.accept_fd()` 拿原始 fd，`scheduler::submit(serve(fd))` 轮转放置；`serve` 在目标 engine 上首次执行（`net::connection{fd}` 取当前 engine 的 ring），此后绑定。listener 的归属与 acceptor 的放置都不需要 engine 对象：`net::listener{port}` 内部取 engine 0 的 ring，`run_at(0, ...)` / `sync_run_at(0, ...)` 负责放置（ADR-0012）。不使用 `SO_REUSEPORT`（ADR-0008）。
+一个 listener 在 engine 0 上，acceptor 用 `listener.accept_fd()` 拿原始 fd，将 `serve(fd)` 交给 `scheduler::submit` 的 idle handoff / 共享队列；`serve` 在目标 engine 上首次执行后才构造 `net::connection{fd}`，绑定当前 engine 的 ring。连接已绑定 ring 后不能随意跨线程，scheduler 不自动迁移它。listener 的归属与 acceptor 的放置用 `net::listener{port}` + `run_at(0, ...)` / `sync_run_at(0, ...)` 表达（ADR-0012）。不使用 `SO_REUSEPORT`，也不保证 TCP 连接均分（ADR-0008 / ADR-0015）。
 
-代价与边界：acceptor 单线程且与 engine 0 共用线程；每条连接一次跨线程入队 + 唤醒；队列满按 ADR-0004 丢连接并关 fd。关停仍只 cancel listener，而仍打开的连接（idle recv）会让 `stop()` 等到它们结束。trace 里 accept 与 echo 分属两条线程轨道。
+代价与边界：acceptor 单线程且与 engine 0 共用线程；任务可能在同一 engine 或其它 engine 首次执行，入队与唤醒开销取决于实际路径。共享队列满时按 ADR-0004 拒绝提交，调用方仍须处理原始 fd 的所有权。关停取消 listener 后，仍有未完成 recv 的连接会让 `stop()` 等待；只悬挂在 event 上的任务则不保证等完。trace 里的 accept 与 echo 可能位于同一条轨道。
 
 ## 文件布局约定
 
@@ -179,12 +183,12 @@ include/llco/
 | 模块 | 机制 | 换法 |
 |---|---|---|
 | queue | 别名 + 薄适配器 | 改 `runtime/queue.decl.hpp` 里的 `queue_backend`（容量常量在 `config.hpp`）；队列装什么元素由使用方自己写，engine 的成员类型在 `runtime/engine.decl.hpp` |
-| 放置规则 | 硬编码在 scheduler 里（一个原子游标，ADR-0005） | 出现第二种放置需求时再抽接口 |
+| 放置规则 | scheduler 内的 idle handoff + 共享队列（ADR-0015） | 尚无可替换策略接口 |
 | IO | 只有一个实现（io_uring），具体类 + awaiter | 出现第二个后端时再抽接口；`io/ring.*` 管环与完成分发，`io/op.*` 是可等待操作，只许 op 依赖 ring |
 | 网络 | `send`/`recv` + `accept`/`connect` + `cancel` + `timeout`，IPv4 only | 要 IPv6 / TLS 时再扩，不抽后端接口 |
 | trace | 编译期开关 | `LLCO_TRACE=ON`（默认关，零开销） |
 
-热路径（queue）用静态多态保证内联；目前没有非热虚接口——放置规则硬编码（ADR-0005），出现第二种需求时再抽。CMake 只生成 `config.hpp`，不靠条件排除源码。
+热路径（queue）用静态多态保证内联；目前没有非热虚接口，放置规则直接实现于 scheduler（ADR-0015）。CMake 只生成 `config.hpp`，不靠条件排除源码。
 
 ## 工程约束（本机实测，2026-10）
 
@@ -215,7 +219,7 @@ include/llco/
   - `prep_accept` 的 flags 只作用于新 socket（`SOCK_NONBLOCK|SOCK_CLOEXEC`），不影响 accept 本身；`accept(NULL, NULL)` 合法；`prep_connect` 在提交时拷走地址，阻塞/非阻塞 socket 都能用。
   - `prep_cancel_fd` 能打断 pending accept：cancel 的 CQE 先到，目标随后（`-ECANCELED`）。带 `IORING_ASYNC_CANCEL_ALL` 时 cancel 的 `res` 是被取消的个数（同 fd 上 2 个未完成 read 就是 `2`），没有可取消的 op 时是 `0`；不带 `ALL` 时只停第一个匹配项，成功返回 `0`，没找到返回 `-ENOENT`。按 fd 取消碰不到 timeout，停定时器要按 `user_data` 取消。
   - 本机 `nc` 是 OpenBSD netcat 1.226（`/usr/bin/nc`，另有 `/usr/bin/netcat`），没有 `ncat`/`socat`；loopback 的 connect + echo 实测可用。
-- **唤醒只在循环阻塞时发生**（`strace -c -f`，1000 个任务）：`write` 1006 → 9、`read` 1009 → 14；饱和注入 10 万次 push 只唤醒 1 次。生产慢于消费时每次 push 都会唤醒（~88/250），因为线程确实处于阻塞状态。
+- **M7 的普通入队唤醒测量**（历史数据，`strace -c -f`，1000 个任务）：`write` 1006 → 9、`read` 1009 → 14；饱和注入 10 万次 push 只唤醒 1 次。该测量不能代表新增的 idle handoff 路径：后者 claim 后无条件 signal，当前性能需重新实测。
 - **测试统一 30s 超时**：`gtest_discover_tests(... PROPERTIES TIMEOUT 30)`。M5 起有阻塞原语，实现写错会让用例挂死而不是失败，超时至少能让 ctest 报出来。
 - **可视化**：本机 `perf` 无法录 sched tracepoint（tracefs 只读、`perf_event_paranoid=2`、无 sudo），统一走 **Chrome Trace JSON + Perfetto**。本机**没有** `trace_processor`（也没有 `perfetto` Python 模块），所以 trace 的结构校验用 `python3` + `json`，可视化只能人工把 `trace.json` 拖进 ui.perfetto.dev。
 
@@ -236,4 +240,4 @@ work stealing、协作式取消（`stop_token` 传播）、优先级队列、手
 - **`stop()` 对自我续期的任务无界**：连接上待完成的 `recv` 会让 `running_io` 永不归零，`stop()` 就一直等；这类任务需要先 `io::cancel` 打断。未完成的 `io::timeout` 计入 `running_io`，所以长延时会让 `stop()` 等到到期。
 - **engine 默认不绑核**：`scheduler::init(count)` 不传核表时，engine 线程由内核放置。隔离核机器（`isolcpus`）上隔离核没有周期性负载均衡，一个进程的所有 engine 线程会挤在同一个核上，多 engine 因此不扩展；要测扩展性或部署到这类机器，必须用 `init(count, cpus)` 显式绑核（ADR-0013）。
 - **网络层边界**：IPv4 only（`connect` 收 `sockaddr_in`）；没有 `TCP_NODELAY`、没有连接数上限、没有连接级超时（`io::timeout` 只提供一个定时器 op，到期不会取消别的 op）。
-- **队列满载**：`scheduler::submit` 返回 `false` 且帧被销毁，调用方必须检查返回值（ADR-0004）。
+- **队列满载**：`scheduler::submit` 未能 idle 直投且共享队列满时返回 `false` 并销毁帧；本地队列仍有空位也不会再尝试 busy engine。调用方必须检查返回值（ADR-0004 / ADR-0015）。

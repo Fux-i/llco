@@ -5,7 +5,7 @@ llco 是一个 C++23 协程编排框架：用协程写 off-hot-path 的多任务
 ## 执行与调度
 
 **engine**:
-一个单线程执行上下文，拥有一个待 resume 的句柄队列，一次只推进一个协程，直到它挂起。
+一个单线程执行上下文，拥有自己的本地队列，也可领取**共享队列**中的任务；一次只推进一个协程，直到它挂起。
 _Avoid_: executor, worker, event loop
 
 **manual engine**:
@@ -13,7 +13,7 @@ _Avoid_: executor, worker, event loop
 _Avoid_: fake engine, mock engine
 
 **scheduler**:
-进程内唯一的组件，拥有多个 engine、并按放置策略把任务交给其中一个；`scheduler::init(n)` 建池并可重建（ADR-0010）。
+进程内唯一的调度组件，拥有多个 **engine** 和一个**共享队列**，负责未启动任务的放置。
 _Avoid_: dispatcher, thread pool, balancer
 
 **acceptor**:
@@ -21,8 +21,16 @@ _Avoid_: dispatcher, thread pool, balancer
 _Avoid_: listener, accept thread
 
 **placement policy**:
-scheduler 决定"这个任务放进哪个 engine"的规则。当前只有一种实现——轮转（round robin）——直接写在 `scheduler` 里，没有可替换的接口（ADR-0005）。
+**scheduler** 决定未启动任务在哪里首次执行的规则；当前优先做 **idle handoff**，未被接收的任务进入**共享队列**。
 _Avoid_: strategy, load balancing algorithm
+
+**idle handoff（空闲直投）**:
+将未启动任务直接交给一个声明空闲的 **engine**；它是尽力而为的放置，不承诺严格轮转或任务均分。
+_Avoid_: round robin, least loaded
+
+**shared queue（共享队列）**:
+由 **scheduler** 持有、供多个 **engine** 领取未启动任务的有界队列；已启动任务不会自动移入其中。
+_Avoid_: global run queue, work stealing queue
 
 **cross-engine resume（跨 engine 恢复）**:
 把一个挂起协程的后续执行交给另一个 engine 的动作，入口是 `co_await resume_on(e)`。
@@ -71,7 +79,7 @@ _Avoid_: dispatch, route
 _Avoid_: run_on, submit_to
 
 **pin**:
-用 `run_at` / `submit_at` 指定唯一目标 engine 的动作，与 `submit` 的轮转相对。
+用 `run_at` / `submit_at` 指定首次执行的唯一目标 **engine** 的动作；后续恢复仍遵循所用 awaiter 的约定。
 _Avoid_: bind, assign
 
 **sync_wait**:
@@ -89,7 +97,7 @@ _Avoid_: idle wait, sleep point
 _Avoid_: doorbell, signal, interrupt
 
 **queue-full policy**:
-队列满时 engine 采取的行为。
+本地队列或**共享队列**满时，相应提交或恢复路径采取的行为。
 _Avoid_: full policy, overload policy, backpressure mode
 
 **backpressure**:

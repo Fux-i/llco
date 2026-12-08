@@ -6,10 +6,10 @@
 | ---- | ---- | -------- | --------------------------------- |
 | [run.cpp](run.cpp) | 提交任务的四种写法 | `run`、`sync_run` | 默认池（核数条）的 `engine-i` 轨道各跑一小段 |
 | [chain.cpp](chain.cpp) | 三层嵌套与取值 | `task<T>`、`sync_wait` | 只有 `main` 一条轨道，嵌套切片都在这条线上 |
-| [fanout.cpp](fanout.cpp) | 8 个子任务 fan-out + fan-in | `run`、`latch` | `child` 切片分散到 `engine-0..3`，父任务等 latch |
+| [fanout.cpp](fanout.cpp) | 8 个子任务 fan-out + fan-in | `run`、`latch` | 观察 `child` 实际落在哪些 `engine-i` 轨道，父任务等 latch；不保证均分 |
 | [resume_on.cpp](resume_on.cpp) | 跨 engine 继续执行 | `resume_on` | 同一段 `resume` 从 `engine-0` 换到 `engine-1` |
 | [io_read.cpp](io_read.cpp) | 一次 io_uring read | `io::read`、`current_engine()` | engine 先阻塞，`::write` 之后协程被内核唤醒 |
-| [echo_server.cpp](echo_server.cpp) | TCP 回显，accept 后交给 scheduler | `net::listener`、`net::connection`、`run_at` | `accept` 在 `engine-0`，每条连接的 echo 在别的轨道 |
+| [echo_server.cpp](echo_server.cpp) | TCP 回显，accept 后交给 scheduler | `net::listener`、`net::connection`、`run_at` | `accept` 在 `engine-0`，echo 在首次领取任务的 engine 轨道，可能仍是 `engine-0` |
 | [trace.cpp](trace.cpp) | 给自己的代码加切片 | `trace::scope` | `pipeline/load/compute` 嵌在 engine 的 `resume` 里 |
 
 ## 构建与运行

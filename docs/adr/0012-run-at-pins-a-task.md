@@ -1,12 +1,12 @@
 # run_at：把任务钉在一个 engine 上
 
-`run` / `sync_run` 只回答"提交"，不回答"放到哪"——它们走 scheduler 的轮转。需要"就在 engine i 上"的场合（唯一的 acceptor、关停时那一发 cancel、bench 里钉住一个 engine），之前只能写 `scheduler::engine_at(i).spawn(task)`。它有两个毛病：`spawn` 满载时销毁帧返回 `false`，示例里的 `(void)` 等于"没放上去，也不吭声"；以及 `engine_at` 把 engine 对象塞进了用户代码。
+`run` / `sync_run` 只回答"提交"，不回答"放到哪"——它们走 scheduler 的默认放置（当前为 idle handoff + 共享队列，见 [ADR-0015](0015-idle-handoff-and-shared-queue.md)）。需要"就在 engine i 上"的场合（唯一的 acceptor、关停时那一发 cancel、bench 里钉住一个 engine），之前只能写 `scheduler::engine_at(i).spawn(task)`。它有两个毛病：`spawn` 满载时销毁帧返回 `false`，示例里的 `(void)` 等于"没放上去，也不吭声"；以及 `engine_at` 把 engine 对象塞进了用户代码。
 
-新增 `llco::run_at(index, ...)` / `sync_run_at(index, ...)`，各三个重载与 `run` / `sync_run` 一一对应；底层是新的 `scheduler::submit_at(index, task<T>&&) -> bool`——与 `submit` 的差别只有一处：不做沿环重试，只试指定的那个 engine。
+新增 `llco::run_at(index, ...)` / `sync_run_at(index, ...)`，各三个重载与 `run` / `sync_run` 一一对应；底层是新的 `scheduler::submit_at(index, task<T>&&) -> bool`——只进入指定 engine 的本地队列并使用该 engine 的异常 handler，不走 `submit` 的 idle 扫描与共享队列。
 
 ## 三点约定
 
-1. **pin 不重试**。`submit` 满了一整圈换 engine（ADR-0004），`submit_at` 不换：换了就不是 pin。代价是 engine i 的队列满时 `run_at(i, ...)` 抛，而同样的负载 `run` 会把同一个帧挪到别的 engine 成功。这是 pin 的应有代价，不是缺陷。
+1. **pin 不换目标**。`submit_at` 只试指定 engine 的本地队列，满时 `run_at(i, ...)` 抛；`submit` 则尝试 idle handoff，未被接收后进入共享队列。捕获 ring 相关对象的任务即使未启动也必须 pin 到所属 engine；后续恢复仍受 awaiter 规则约束，event 满载时的内联回退不保证线程亲和。
 2. **失败一律抛**。`submit_at` 返回 bool，`run_at` / `sync_run_at` 按 `run` 家族的契约转成 `std::runtime_error`。`submit_at` 保留 `submit` 里的 `m_running` 检查——少了它就是"`stop()` 之后把帧塞进一个永远不再排空的队列"：`run` 会抛、`run_at` 会静默吞、`sync_run_at` 直接挂死。这正是不能直接用 `engine::spawn` 的原因。
 3. **只收 index，不收到 `engine&`**。`resume_on` 收 `Executor&` 是因为它是协程里的挂起点，调用点通常已握着引用，而且它的概念约束不该绑到 scheduler；`run_at` 是提交入口，调用点在 bootstrap 里，手里只有一个数字。不为了对称给 `resume_on` 加 index 重载。
 

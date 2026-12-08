@@ -14,14 +14,14 @@ task<> job(latch *done) {
 
 task<> fan_out(latch *done) {
     for (int i = 0; i < JOBS; ++i)
-        run(job(done));                 // each child lands on the next engine
+        run(job(done));                 // idle handoff, or shared queue when busy
     co_await done->wait();              // when_all, in one line
 }
 
 int main() {
     scheduler::init(4);
     latch all{JOBS};
-    sync_run(fan_out(&all));            // 8 x 20 ms on 4 engines: ~41 ms, not 160 ms
+    sync_run(fan_out(&all));            // wait for all children; elapsed time depends on scheduling
 }
 ```
 
@@ -49,12 +49,14 @@ scripts/trace.sh fanout     # 生成 trace.json，可借助 ui.perfetto.dev 可�
 ```mermaid
 flowchart LR
   U["task&lt;T&gt; + co_await"] -->|"run / sync_run / submit"| S["scheduler（进程单例）"]
-  S -->|"try_add 轮转放置"| E["engine 0..N"]
-  E --> Q["无锁 MPMC 队列"]
+  S -->|"idle handoff"| E["engine 0..N"]
+  S -->|"未被 idle engine 接收"| Q["有界共享队列"]
+  Q -->|"每轮最多领取一个"| E
+  E --> L["本地队列"]
   E --> R["io_uring + eventfd（同一个阻塞点）"]
 ```
 
-各层级间单向依赖。分层理由与每处取舍见 [docs/architecture.md](docs/architecture.md)。
+`submit` 从轮转起点扫描空闲 engine，未被接收的任务进入容量为 8192 的共享队列；不向忙碌 engine 的本地队列回退。engine 只接受可选队列源，不依赖 scheduler。该规则不保证严格轮转、TCP 连接均分或不饿死。分层理由与每处取舍见 [docs/architecture.md](docs/architecture.md)。
 
 ## 文档
 
@@ -64,6 +66,8 @@ flowchart LR
 - [GLOSSARY.md](GLOSSARY.md) —— 术语表
 
 ## 性能
+
+以下保留原有测量结果，未用于验证新增 idle handoff / 共享队列路径；当前放置规则的吞吐、延迟与分布需要重新测量。
 
 运行时微基准（同机 A/B）：单次 `try_add`、跨线程唤醒、`spawn` + 完成、`sync_wait` 往返、`resume_on` 往返。方法见 [docs/bench.md](docs/bench.md)。
 
@@ -95,7 +99,10 @@ echo_server 对照组，裸机 Ryzen 5 PRO 6650U + NixOS 6.18，4 KB 消息、�
 
 - 没有子任务级取消与超时：`io::cancel` 按 fd 取消，`io::timeout` 只做定时，到期不会取消别的 op。`stop()` 要等 `running_io() == 0`，连接上待完成的 `recv` 必须先 `io::cancel` 才能退出，未完成的 timer 也让 `stop()` 等到到期。
 - IPv4 only；`net::connection` 不设 `TCP_NODELAY`（示例与压测载体自己设）、没有连接数上限。
-- 队列有界（8192）：满载时 `scheduler::submit` 返回 `false` 并销毁帧（[ADR-0004](docs/adr/0004-full-queue-policy.md)）。
+- 本地队列和共享队列容量各为 `QUEUE_CAPACITY = 8192`：`scheduler::submit` 未能直投且共享队列满时返回 `false` 并销毁帧（[ADR-0004](docs/adr/0004-full-queue-policy.md)）。
+- `stop()` 先向全部 engine 请求停止，再逐个等待本地/共享队列排空和各自 `running_io() == 0`；不保证等待任意悬挂在 event 上的任务完成。
+- 已启动任务不会自动迁移；捕获 ring 相关对象的任务即使尚未启动，也必须用 `submit_at` / `run_at` 提交到所属 engine。event 恢复在本地队列满时仍可回退到调用线程内联，不能据此承诺任意恢复路径的线程亲和。
+- `scheduler::pending()` 只采样共享队列积压，不统计本地队列、in-flight 任务或 I/O。`submit` 的异常由 scheduler handler 管理，`submit_at` / `spawn` 使用 engine handler（[ADR-0015](docs/adr/0015-idle-handoff-and-shared-queue.md)）。
 - `scheduler` 是进程内单例，`init` / `stop` 不得与 `submit` 并发。
 - engine 默认不绑核：`init(count)` 不传核表时线程由内核放置，`isolcpus` 机器上会挤在一个核（[ADR-0013](docs/adr/0013-engine-affinity.md)）。
 - `trace::flush` 只能在没有其它线程产生事件时调用（典型：所有 engine 停止后）。

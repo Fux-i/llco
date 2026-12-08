@@ -1,5 +1,7 @@
 # io 的提交、完成与关停各只有一条路径
 
+> 修订（[ADR-0015](0015-idle-handoff-and-shared-queue.md)）：当前循环在本地 drain 与 submit/reap 之间最多执行一个共享任务；阻塞与退出都检查本地/共享队列，退出还须本 engine 的 `running_io() == 0`。scheduler 先向全部 engine 请求停止，再逐个 join；不保证任意 event 悬挂任务完成。以下保留原始 I/O 决策与测量。
+
 M11 把读写做成 awaiter：`co_await io::read(ring, fd, buffer)` 只负责填 SQE，**提交**由 engine 循环统一做；CQE 在 `ring::reap()` 里**内联**恢复等待者；`engine::stop()` 要等到内核不再持有本 engine 的 op 才返回。四件事各自只有一条路，没有第二条。
 
 ## 1. `user_data` 指回 awaiter，`nullptr` 表示"未登记"

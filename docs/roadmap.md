@@ -5,6 +5,8 @@
 > 文中的示例文件名与二进制名是当时的：`examples/engine_manual.cpp`、`examples/threaded_engine.cpp` 与 `./build/bin/scheduler` 后来并成了 `examples/run.cpp`（`./build/bin/run`），`scripts/trace.sh scheduler` 对应的命令现在是 `scripts/trace.sh run`。
 >
 > 各里程碑"完成标志"里写的"四套构建"是当时的门禁；现在是五套（加了 `tsan`），见 [architecture.md](architecture.md)。
+>
+> M8/M13 的轮转放置、沿环满载重试、均分测试与 M10 的 fanout 耗时是当时的实现和测量记录。当前 `submit` 使用 idle handoff + 有界共享队列，不保证严格轮转、TCP 均分或固定耗时；唤醒与停机语义也已更新，见 [ADR-0015](adr/0015-idle-handoff-and-shared-queue.md)。下文保留历史记录。
 
 每个里程碑都**测试先行**：先写会失败的用例，确认它失败的原因正是"这个功能还不存在"，再动手实现。失败应当表现为断言不成立，而不是编译不过——编译不过说明接口还没定，先补声明。
 

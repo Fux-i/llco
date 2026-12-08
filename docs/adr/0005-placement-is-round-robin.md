@@ -1,5 +1,7 @@
 # 放置先硬编码 round-robin，不做策略抽象
 
+> 放置规则已由 [ADR-0015](0015-idle-handoff-and-shared-queue.md) 取代：轮转游标仅决定 idle 扫描起点；未被 idle engine 接收的任务进入有界共享队列，不再沿环试投 busy engine，也不保证严格 RR 或 TCP 均分。不做策略抽象的决定保留。下文记录原始决策。
+
 `scheduler` 用一个 `std::atomic<unsigned>` 游标决定放置：`m_next.fetch_add(1) % n`。没有 `placement_policy` 接口，没有虚函数，也没有 `least_loaded`。M8 原计划两个策略，实现前砍掉：只有一种放置规则时，虚接口换来的只是"将来好扩展"的期权，代价却是一个堆对象、一个构造参数和一个必须先解释才能读懂的抽象。真出现第二种放置需求时再抽，那时才知道接口该长什么样。
 
 ## Considered Options

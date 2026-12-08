@@ -1,5 +1,7 @@
 # engine 的唯一阻塞点是 ring 绑定的 eventfd，阻塞在 read()
 
+> 修订（[ADR-0015](0015-idle-handoff-and-shared-queue.md)）：普通入队通知通过 idle 状态合并，idle handoff 在 claim 后无条件 signal；发布与入睡两侧使用 `seq_cst` fence。阻塞前复查本地/共享队列、CQ、SQ 和 stop；共享队列每轮最多领取一个任务。以下保留阻塞点的原始决策与测量。
+
 每个 engine 在第一次 `start()` 时创建一个 io_uring 实例（每个 engine 一个，之后跨 `start`/`stop` 复用，不重复构造，并且只由本 engine 线程使用），再用 `io_uring_register_eventfd` 把该 engine 的 eventfd 绑进 ring。engine 线程在没有任务、也没有完成事件时阻塞在 `read(eventfd)` 上：内核在 CQE 完成时写这个 fd，任何线程投递任务后也写同一个 fd——于是"完成通知"和"跨线程唤醒"共用一个阻塞点。被唤醒之后分别排空任务队列与 CQ ring（`io_uring_peek_cqe` / `io_uring_cqe_seen`，全程不调 `io_uring_wait_cqe`）。
 
 ## 实测（2026-10-22，本机 WSL2 内核 6.18.40；liburing 头 2.10 / 运行库 2.5）

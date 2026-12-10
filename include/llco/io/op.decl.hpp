@@ -23,7 +23,7 @@ class [[LLCO_AWAIT_HINT]] rw_awaiter : public completion {
         Read,
         Write,
         Recv,
-        Send
+        Send,
     };
 
   private:

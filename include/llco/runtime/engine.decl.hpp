@@ -109,9 +109,9 @@ class engine {
     auto drain() -> std::size_t;
 
     // transfers ownership; false when full (the frame is destroyed)
-    template <typename T>
+    template <typename T, FrameAllocator Alloc>
     [[LLCO_DISCARD_HINT]]
-    auto spawn(task<T> &&t) noexcept -> bool;
+    auto spawn(task<T, Alloc> &&t) noexcept -> bool;
 
     // hands a released frame over; false leaves ownership with the caller (unlike spawn)
     template <typename P>

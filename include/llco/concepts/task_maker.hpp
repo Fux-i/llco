@@ -12,8 +12,8 @@ namespace detail {
 template <typename>
 struct is_task : std::false_type {};
 
-template <typename T>
-struct is_task<task<T>> : std::true_type {};
+template <typename T, FrameAllocator Alloc>
+struct is_task<task<T, Alloc>> : std::true_type {};
 
 } // namespace detail
 

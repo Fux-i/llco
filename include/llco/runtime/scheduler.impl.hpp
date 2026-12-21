@@ -83,8 +83,8 @@ inline auto scheduler::engine_at(unsigned index) -> engine & {
     return *s.m_engines[index];
 }
 
-template <typename T>
-auto scheduler::submit(task<T> &&t) -> bool {
+template <typename T, FrameAllocator Alloc>
+auto scheduler::submit(task<T, Alloc> &&t) -> bool {
     auto &s = instance();
     s.ensure_started();
     if (!s.m_running) {
@@ -110,8 +110,8 @@ auto scheduler::submit(task<T> &&t) -> bool {
     return true;
 }
 
-template <typename T>
-auto scheduler::submit_at(unsigned index, task<T> &&t) -> bool {
+template <typename T, FrameAllocator Alloc>
+auto scheduler::submit_at(unsigned index, task<T, Alloc> &&t) -> bool {
     auto &s = instance();
     s.ensure_started();
     if (!s.m_running) {

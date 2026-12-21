@@ -44,6 +44,14 @@ ctest --preset default
 scripts/trace.sh fanout     # 生成 trace.json，可借助 ui.perfetto.dev 可视化
 ```
 
+## 协程帧分配
+
+`task<T>` 保留编译器原生分配路径。`task<T, Alloc>` 用 [FrameAllocator](include/llco/concepts/frame_allocator.hpp) 指定静态分配策略，`run` 系列创建的包装帧也使用该策略。嵌套任务各自按返回类型选择分配器。编译器可以省略帧分配。
+
+- `Alloc::allocate(n)` 按字节分配，至少满足默认 `new` 对齐，失败抛异常。`Alloc::deallocate(p, n) noexcept` 必须支持另一线程按原地址、原字节数释放。
+- 使用自定义策略时，若返回值 `T` 需要更高对齐，llco 会额外申请填充空间并保存原地址。仅凭帧大小无法推断参数和跨挂起点局部变量的对齐要求；它们需要更高对齐时，分配器须自行保证。
+- `sync_run` 和 `sync_run_at` 在提交途中分配失败，会等待已接收的任务完成再抛出原异常。TaskMaker 在 engine 上执行时抛出的异常仍交给对应的 detached handler。
+
 ## 架构
 
 ```mermaid

@@ -267,8 +267,8 @@ auto engine::try_adopt(std::coroutine_handle<P> handle) noexcept -> bool {
     return try_add(handle);
 }
 
-template <typename T>
-auto engine::spawn(task<T> &&t) noexcept -> bool {
+template <typename T, FrameAllocator Alloc>
+auto engine::spawn(task<T, Alloc> &&t) noexcept -> bool {
     auto handle = t.release();
     if (try_adopt(handle))
         return true;

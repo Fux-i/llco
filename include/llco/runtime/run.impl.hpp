@@ -3,8 +3,8 @@
 #include <llco/runtime/run.decl.hpp>
 #include <llco/runtime/scheduler.decl.hpp>
 
-#include <atomic>
-#include <semaphore>
+#include <cstddef>
+#include <latch>
 #include <stdexcept>
 #include <utility>
 
@@ -12,47 +12,61 @@ namespace llco {
 
 namespace detail {
 
-// Waits for a batch of submitted tasks; the last count_down releases the blocked caller.
+// The caller owns the tasks until every accepted wrapper has finished.
 class batch {
   private:
-    std::atomic<unsigned> m_pending;
-    std::binary_semaphore m_done{0};
+    std::latch     m_done;
+    std::ptrdiff_t m_unsubmitted;
+
+    template <typename T, FrameAllocator Alloc>
+    static task<void, Alloc> counted(task<T, Alloc> *t, std::latch *done) {
+        // A throwing task must also unblock the caller when the detached handler returns.
+        const struct completion {
+            std::latch *done;
+            ~completion() {
+                done->count_down();
+            }
+        } notify{done};
+        (void)co_await *t;
+    }
 
   public:
-    explicit batch(unsigned count) noexcept : m_pending{count} {
-        if (count == 0)
-            m_done.release();
+    explicit batch(std::ptrdiff_t count) : m_done{count}, m_unsubmitted{count} {}
+
+    // Also drain on allocation failure, discounting rejected and unattempted tasks.
+    ~batch() {
+        if (m_unsubmitted != 0)
+            m_done.count_down(m_unsubmitted);
+        m_done.wait();
     }
 
-    void count_down() noexcept {
-        if (m_pending.fetch_sub(1, std::memory_order_acq_rel) == 1)
-            m_done.release();
+    void submit(auto &t) {
+        if (scheduler::submit(counted(&t, &m_done)))
+            --m_unsubmitted;
     }
 
-    void wait() noexcept {
-        m_done.acquire();
+    void submit_at(unsigned index, auto &t) {
+        if (scheduler::submit_at(index, counted(&t, &m_done)))
+            --m_unsubmitted;
+    }
+
+    void check() const {
+        if (m_unsubmitted != 0)
+            throw std::runtime_error{"scheduler is full"};
     }
 };
-
-// Runs the task for the batch and drops its value; the detached frame self-destroys.
-// The pointer is the caller's task, which outlives the call because sync_run blocks.
-template <typename T>
-task<> counted(task<T> *t, batch *b) {
-    (void)co_await *t;
-    b->count_down();
-}
 
 // Holds the callable inside a frame: a lambda coroutine keeps its closure as "this", so the
 // closure must outlive the frame it starts.
 template <typename F>
-task<> invoked(F make) {
+auto invoked(F make) -> task<void, typename std::remove_cvref_t<decltype(make())>::allocator_type> {
     co_await make();
 }
 
 } // namespace detail
 
-template <typename... T>
-void run(task<T> &&...tasks) {
+template <typename... T, FrameAllocator... Alloc>
+void run(task<T, Alloc> &&...tasks) {
     if (!(scheduler::submit(std::move(tasks)) && ...))
         throw std::runtime_error{"scheduler is full"};
 }
@@ -69,8 +83,8 @@ void run(R &&tasks) {
             throw std::runtime_error{"scheduler is full"};
 }
 
-template <typename... T>
-void run_at(unsigned index, task<T> &&...tasks) {
+template <typename... T, FrameAllocator... Alloc>
+void run_at(unsigned index, task<T, Alloc> &&...tasks) {
     if (!(scheduler::submit_at(index, std::move(tasks)) && ...))
         throw std::runtime_error{"scheduler is full"};
 }
@@ -87,20 +101,11 @@ void run_at(unsigned index, R &&tasks) {
             throw std::runtime_error{"scheduler is full"};
 }
 
-template <typename... T>
-void sync_run(task<T> &&...tasks) {
-    detail::batch done{static_cast<unsigned>(sizeof...(T))};
-    bool          all        = true;
-    auto          submit_one = [&done, &all](auto &t) {
-        if (scheduler::submit(detail::counted(&t, &done)))
-            return;
-        all = false;
-        done.count_down();
-    };
-    (submit_one(tasks), ...);
-    done.wait();
-    if (!all)
-        throw std::runtime_error{"scheduler is full"};
+template <typename... T, FrameAllocator... Alloc>
+void sync_run(task<T, Alloc> &&...tasks) {
+    detail::batch batch{sizeof...(T)};
+    (batch.submit(tasks), ...);
+    batch.check();
 }
 
 template <TaskMaker F>
@@ -110,33 +115,17 @@ void sync_run(F &&make) {
 
 template <SizedTaskBatch R>
 void sync_run(R &&tasks) {
-    detail::batch done{static_cast<unsigned>(std::ranges::size(tasks))};
-    bool          all = true;
-    for (auto &t : std::forward<R>(tasks)) {
-        if (scheduler::submit(detail::counted(&t, &done)))
-            continue;
-        all = false;
-        done.count_down();
-    }
-    done.wait();
-    if (!all)
-        throw std::runtime_error{"scheduler is full"};
+    detail::batch batch{std::ranges::ssize(tasks)};
+    for (auto &t : std::forward<R>(tasks))
+        batch.submit(t);
+    batch.check();
 }
 
-template <typename... T>
-void sync_run_at(unsigned index, task<T> &&...tasks) {
-    detail::batch done{static_cast<unsigned>(sizeof...(T))};
-    bool          all        = true;
-    auto          submit_one = [&done, &all, index](auto &t) {
-        if (scheduler::submit_at(index, detail::counted(&t, &done)))
-            return;
-        all = false;
-        done.count_down();
-    };
-    (submit_one(tasks), ...);
-    done.wait();
-    if (!all)
-        throw std::runtime_error{"scheduler is full"};
+template <typename... T, FrameAllocator... Alloc>
+void sync_run_at(unsigned index, task<T, Alloc> &&...tasks) {
+    detail::batch batch{sizeof...(T)};
+    (batch.submit_at(index, tasks), ...);
+    batch.check();
 }
 
 template <TaskMaker F>
@@ -146,17 +135,10 @@ void sync_run_at(unsigned index, F &&make) {
 
 template <SizedTaskBatch R>
 void sync_run_at(unsigned index, R &&tasks) {
-    detail::batch done{static_cast<unsigned>(std::ranges::size(tasks))};
-    bool          all = true;
-    for (auto &t : std::forward<R>(tasks)) {
-        if (scheduler::submit_at(index, detail::counted(&t, &done)))
-            continue;
-        all = false;
-        done.count_down();
-    }
-    done.wait();
-    if (!all)
-        throw std::runtime_error{"scheduler is full"};
+    detail::batch batch{std::ranges::ssize(tasks)};
+    for (auto &t : std::forward<R>(tasks))
+        batch.submit_at(index, t);
+    batch.check();
 }
 
 } // namespace llco

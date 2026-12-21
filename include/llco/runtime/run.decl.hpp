@@ -10,8 +10,8 @@
 namespace llco {
 
 // Submits every task and returns; throws std::runtime_error on the first rejection (ADR-0004).
-template <typename... T>
-void run(task<T> &&...tasks);
+template <typename... T, FrameAllocator... Alloc>
+void run(task<T, Alloc> &&...tasks);
 
 // Runs what the callable returns, e.g. llco::run([] -> task<> { co_return; });
 template <TaskMaker F>
@@ -23,8 +23,8 @@ void run(R &&tasks);
 
 // Pins every task to one engine and returns; throws std::runtime_error on the first rejection,
 // and index must be below scheduler::size() (ADR-0012).
-template <typename... T>
-void run_at(unsigned index, task<T> &&...tasks);
+template <typename... T, FrameAllocator... Alloc>
+void run_at(unsigned index, task<T, Alloc> &&...tasks);
 
 // Pins what the callable returns to one engine and returns.
 template <TaskMaker F>
@@ -35,8 +35,8 @@ template <TaskBatch R>
 void run_at(unsigned index, R &&tasks);
 
 // Submits every task and blocks until all of them have finished.
-template <typename... T>
-void sync_run(task<T> &&...tasks);
+template <typename... T, FrameAllocator... Alloc>
+void sync_run(task<T, Alloc> &&...tasks);
 
 // Runs what the callable returns, then blocks.
 template <TaskMaker F>
@@ -48,8 +48,8 @@ void sync_run(R &&tasks);
 
 // Pins every task to one engine and blocks until all of them have finished; throws
 // std::runtime_error on the first rejection, and must not run on that engine (ADR-0012).
-template <typename... T>
-void sync_run_at(unsigned index, task<T> &&...tasks);
+template <typename... T, FrameAllocator... Alloc>
+void sync_run_at(unsigned index, task<T, Alloc> &&...tasks);
 
 // Pins what the callable returns to one engine, then blocks.
 template <TaskMaker F>

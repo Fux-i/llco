@@ -63,15 +63,15 @@ class scheduler {
 
     // Hands a fresh task to an idle engine, or queues it for the next available engine.
     // False when stopped or the shared queue is full; rejected frames are destroyed.
-    template <typename T>
+    template <typename T, FrameAllocator Alloc>
     [[LLCO_DISCARD_HINT]]
-    static auto submit(task<T> &&t) -> bool;
+    static auto submit(task<T, Alloc> &&t) -> bool;
 
     // pins the frame to one engine, without shared fallback; false when stopped or that
     // engine is full, so index must be below size()
-    template <typename T>
+    template <typename T, FrameAllocator Alloc>
     [[LLCO_DISCARD_HINT]]
-    static auto submit_at(unsigned index, task<T> &&t) -> bool;
+    static auto submit_at(unsigned index, task<T, Alloc> &&t) -> bool;
 };
 
 } // namespace llco

@@ -1,9 +1,14 @@
 #pragma once
 
 #include <coroutine>
+#include <cstddef>
+#include <cstring>
 #include <exception>
 #include <functional>
+#include <iterator>
 #include <llco/attr.hpp>
+#include <llco/concepts/frame_allocator.hpp>
+#include <memory>
 #include <optional>
 #include <semaphore>
 #include <stdexcept>
@@ -11,8 +16,46 @@
 
 namespace llco {
 
-template <typename T>
+template <typename T = void, FrameAllocator Alloc = default_allocator>
 class [[LLCO_AWAIT_HINT]] task;
+
+namespace detail {
+
+template <FrameAllocator Alloc, std::size_t Alignment = __STDCPP_DEFAULT_NEW_ALIGNMENT__>
+struct promise_allocator {
+  private:
+    static auto tail(void *p, std::size_t n) noexcept -> void * {
+        return std::next(static_cast<std::byte *>(p), static_cast<std::ptrdiff_t>(n));
+    }
+
+  public:
+    static auto operator new(std::size_t n) -> void * {
+        if constexpr (Alignment <= __STDCPP_DEFAULT_NEW_ALIGNMENT__)
+            return Alloc::allocate(n);
+
+        // Keep the original pointer past the frame; the tail may be unaligned.
+        auto  space = n + Alignment - 1;
+        auto *base  = Alloc::allocate(space + sizeof(void *));
+        auto *p     = base;
+        std::align(Alignment, n, p, space);
+        std::memcpy(tail(p, n), static_cast<void *>(&base), sizeof(base));
+        return p;
+    }
+
+    static void operator delete(void *p, std::size_t n) noexcept {
+        if constexpr (Alignment > __STDCPP_DEFAULT_NEW_ALIGNMENT__) {
+            std::memcpy(static_cast<void *>(&p), tail(p, n), sizeof(p));
+            n += Alignment - 1 + sizeof(p);
+        }
+        Alloc::deallocate(p, n);
+    }
+};
+
+// Leave allocation lookup to the compiler for ordinary tasks.
+template <std::size_t Alignment>
+struct promise_allocator<default_allocator, Alignment> {};
+
+} // namespace detail
 
 struct promise_base {
     using handle_type       = std::coroutine_handle<>;
@@ -85,9 +128,9 @@ struct promise_base {
     }
 };
 
-template <typename T>
-struct promise : promise_base {
-    using task_type = task<T>;
+template <typename T, FrameAllocator Alloc = default_allocator>
+struct promise : promise_base, detail::promise_allocator<Alloc, alignof(T)> {
+    using task_type = task<T, Alloc>;
 
   private:
     std::optional<T> m_value;
@@ -95,7 +138,7 @@ struct promise : promise_base {
   public:
     auto get_return_object() -> task_type {
         auto handle = std::coroutine_handle<promise>::from_promise(*this);
-        return task<T>(handle);
+        return task_type(handle);
     }
     void return_value(const T &value) {
         m_value.emplace(value);
@@ -116,11 +159,12 @@ struct promise : promise_base {
     }
 };
 
-template <typename T = void>
+template <typename T, FrameAllocator Alloc>
 class task {
   public:
-    using promise_type = promise<T>;
-    using handle_type  = std::coroutine_handle<promise<T>>;
+    using allocator_type = Alloc;
+    using promise_type   = promise<T, Alloc>;
+    using handle_type    = std::coroutine_handle<promise_type>;
 
     // set my caller and continue on me. Then get the result from my promise.
     struct awaiter {
@@ -182,9 +226,9 @@ class task {
     }
 };
 
-template <>
-struct promise<void> : promise_base {
-    using task_type = task<void>;
+template <FrameAllocator Alloc>
+struct promise<void, Alloc> : promise_base, detail::promise_allocator<Alloc> {
+    using task_type = task<void, Alloc>;
 
   public:
     auto get_return_object() -> task_type {

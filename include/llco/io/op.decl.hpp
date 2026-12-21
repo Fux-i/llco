@@ -9,34 +9,33 @@
 #include <cstdint>
 #include <expected>
 #include <span>
-#include <string_view>
 #include <system_error>
+#include <type_traits>
 
 #include <netinet/in.h>
 
 namespace llco::io {
 
-// One in-flight kernel op; it lives in the awaiting frame until reap() hands it a result.
-class [[LLCO_AWAIT_HINT]] rw_awaiter : public completion {
-  public:
-    enum class Kind : std::uint8_t {
-        Read,
-        Write,
-        Recv,
-        Send,
-    };
+enum class Kind : std::uint8_t {
+    Read,
+    Write,
+    Recv,
+    Send,
+};
 
-  private:
+// One in-flight kernel op; it lives in the awaiting frame until reap() hands it a result.
+template <Kind K>
+class [[LLCO_AWAIT_HINT]] rw_awaiter : public completion {
+    using Byte = std::conditional_t<K == Kind::Read || K == Kind::Recv, std::byte, const std::byte>;
+
     ring         *m_ring;
-    std::byte    *m_buffer;
+    Byte         *m_buffer;
     unsigned      m_len;
     std::uint64_t m_offset;
     int           m_fd;
-    Kind          m_kind;
 
   public:
-    rw_awaiter(ring &owner, int fd, std::span<std::byte> buffer, std::uint64_t offset,
-               Kind which) noexcept;
+    rw_awaiter(ring &owner, int fd, std::span<Byte> buffer, std::uint64_t offset) noexcept;
     CLASS_NO_COPY_MOVE(rw_awaiter);
 
     auto await_ready() const noexcept -> bool;
@@ -128,23 +127,18 @@ class [[LLCO_AWAIT_HINT]] timeout_awaiter : public completion {
 };
 
 // Reads into buffer; it must be co_awaited on the ring's owner thread.
-auto read(ring &owner, int fd, std::span<std::byte> buffer, std::uint64_t offset = 0) -> rw_awaiter;
+auto read(ring &owner, int fd, std::span<std::byte> buffer,
+          std::uint64_t offset = 0) -> rw_awaiter<Kind::Read>;
 
 // Writes from buffer to a file or pipe. On a socket use send: this one can raise SIGPIPE.
-auto write(ring &owner, int fd, std::span<std::byte> buffer,
-           std::uint64_t offset = 0) -> rw_awaiter;
+auto write(ring &owner, int fd, std::span<const std::byte> buffer,
+           std::uint64_t offset = 0) -> rw_awaiter<Kind::Write>;
 
 // Reads from a socket; a closed peer reads as zero bytes, not as an error.
-auto recv(ring &owner, int fd, std::span<std::byte> buffer) -> rw_awaiter;
-
-// The same read for character buffers, so call sites skip the byte casts.
-auto recv(ring &owner, int fd, std::span<char> buffer) -> rw_awaiter;
+auto recv(ring &owner, int fd, std::span<std::byte> buffer) -> rw_awaiter<Kind::Recv>;
 
 // Writes to a socket; MSG_NOSIGNAL is always set, so a dead peer is EPIPE and never a signal.
-auto send(ring &owner, int fd, std::span<std::byte> buffer) -> rw_awaiter;
-
-// Writes a string to a socket; the kernel only reads it, so the const is cast away inside.
-auto send(ring &owner, int fd, std::string_view buffer) -> rw_awaiter;
+auto send(ring &owner, int fd, std::span<const std::byte> buffer) -> rw_awaiter<Kind::Send>;
 
 // Accepts one connection on a listening socket; the new socket is non-blocking, close-on-exec.
 auto accept(ring &owner, int listener) -> accept_awaiter;

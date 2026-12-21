@@ -11,68 +11,56 @@
 
 namespace llco::io {
 
-inline rw_awaiter::rw_awaiter(ring &owner, int fd, std::span<std::byte> buffer,
-                              std::uint64_t offset, Kind which) noexcept
+template <Kind K>
+inline rw_awaiter<K>::rw_awaiter(ring &owner, int fd, std::span<Byte> buffer,
+                                 std::uint64_t offset) noexcept
     : m_ring{&owner}, m_buffer{buffer.data()}, m_len{static_cast<unsigned>(buffer.size())},
-      m_offset{offset}, m_fd{fd}, m_kind{which} {}
+      m_offset{offset}, m_fd{fd} {}
 
-inline auto rw_awaiter::await_ready() const noexcept -> bool {
+template <Kind K>
+inline auto rw_awaiter<K>::await_ready() const noexcept -> bool {
     return false;
 }
 
-inline void rw_awaiter::await_suspend(std::coroutine_handle<> handle) {
+template <Kind K>
+inline void rw_awaiter<K>::await_suspend(std::coroutine_handle<> handle) {
     auto *sqe = m_ring->next_sqe();
-    switch (m_kind) {
-    case Kind::Read:
+    if constexpr (K == Kind::Read)
         ::io_uring_prep_read(sqe, m_fd, m_buffer, m_len, m_offset);
-        break;
-    case Kind::Write:
+    else if constexpr (K == Kind::Write)
         ::io_uring_prep_write(sqe, m_fd, m_buffer, m_len, m_offset);
-        break;
-    case Kind::Recv:
+    else if constexpr (K == Kind::Recv)
         ::io_uring_prep_recv(sqe, m_fd, m_buffer, m_len, 0);
-        break;
-    case Kind::Send:
+    else
         ::io_uring_prep_send(sqe, m_fd, m_buffer, m_len, MSG_NOSIGNAL);
-        break;
-    }
     ::io_uring_sqe_set_data(sqe, static_cast<completion *>(this));
     track(*m_ring, handle);
 }
 
-inline auto rw_awaiter::await_resume() const noexcept -> std::expected<std::size_t, std::error_code> {
+template <Kind K>
+inline auto rw_awaiter<K>::await_resume() const noexcept
+    -> std::expected<std::size_t, std::error_code> {
     if (m_result < 0)
         return std::unexpected{std::error_code{-m_result, std::system_category()}};
     return static_cast<std::size_t>(m_result);
 }
 
-inline auto read(ring &owner, int fd, std::span<std::byte> buffer, std::uint64_t offset)
-    -> rw_awaiter {
-    return {owner, fd, buffer, offset, rw_awaiter::Kind::Read};
+inline auto read(ring &owner, int fd, std::span<std::byte> buffer,
+                 std::uint64_t offset) -> rw_awaiter<Kind::Read> {
+    return {owner, fd, buffer, offset};
 }
 
-inline auto write(ring &owner, int fd, std::span<std::byte> buffer, std::uint64_t offset)
-    -> rw_awaiter {
-    return {owner, fd, buffer, offset, rw_awaiter::Kind::Write};
+inline auto write(ring &owner, int fd, std::span<const std::byte> buffer,
+                  std::uint64_t offset) -> rw_awaiter<Kind::Write> {
+    return {owner, fd, buffer, offset};
 }
 
-inline auto recv(ring &owner, int fd, std::span<std::byte> buffer) -> rw_awaiter {
-    return {owner, fd, buffer, 0, rw_awaiter::Kind::Recv};
+inline auto recv(ring &owner, int fd, std::span<std::byte> buffer) -> rw_awaiter<Kind::Recv> {
+    return {owner, fd, buffer, 0};
 }
 
-inline auto send(ring &owner, int fd, std::span<std::byte> buffer) -> rw_awaiter {
-    return {owner, fd, buffer, 0, rw_awaiter::Kind::Send};
-}
-
-inline auto recv(ring &owner, int fd, std::span<char> buffer) -> rw_awaiter {
-    return recv(owner, fd, std::as_writable_bytes(buffer));
-}
-
-inline auto send(ring &owner, int fd, std::string_view buffer) -> rw_awaiter {
-    const auto *raw = static_cast<const void *>(buffer.data());
-    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-const-cast): the kernel only reads for send
-    auto *bytes = const_cast<std::byte *>(static_cast<const std::byte *>(raw));
-    return send(owner, fd, std::span{bytes, buffer.size()});
+inline auto send(ring &owner, int fd, std::span<const std::byte> buffer) -> rw_awaiter<Kind::Send> {
+    return {owner, fd, buffer, 0};
 }
 
 inline accept_awaiter::accept_awaiter(ring &owner, int listener) noexcept

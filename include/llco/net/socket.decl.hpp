@@ -43,13 +43,13 @@ class connection {
     auto operator=(connection &&) -> connection &      = delete;
 
     // Waits for what the peer sent; zero bytes mean it stopped writing.
-    auto recv(std::span<std::byte> buffer) -> io::rw_awaiter;
-    auto recv(std::span<char> buffer) -> io::rw_awaiter;
+    auto recv(std::span<std::byte> buffer) -> io::rw_awaiter<io::Kind::Recv>;
+    auto recv(std::span<char> buffer) -> io::rw_awaiter<io::Kind::Recv>;
 
     // One send op: writes at most the whole buffer and reports how many bytes went out, so a
     // caller that must drain it all loops. MSG_NOSIGNAL, so a dead peer is EPIPE not a signal.
-    auto send(std::span<std::byte> buffer) -> io::rw_awaiter;
-    auto send(std::string_view buffer) -> io::rw_awaiter;
+    auto send(std::span<const std::byte> buffer) -> io::rw_awaiter<io::Kind::Send>;
+    auto send(std::string_view buffer) -> io::rw_awaiter<io::Kind::Send>;
 
     // Half-closes: tells the peer we are done writing.
     void shutdown() const;

@@ -67,20 +67,20 @@ inline connection::~connection() {
         ::close(m_fd);
 }
 
-inline auto connection::recv(std::span<std::byte> buffer) -> io::rw_awaiter {
+inline auto connection::recv(std::span<std::byte> buffer) -> io::rw_awaiter<io::Kind::Recv> {
     return io::recv(*m_ring, m_fd, buffer);
 }
 
-inline auto connection::recv(std::span<char> buffer) -> io::rw_awaiter {
-    return io::recv(*m_ring, m_fd, buffer);
+inline auto connection::recv(std::span<char> buffer) -> io::rw_awaiter<io::Kind::Recv> {
+    return recv(std::as_writable_bytes(buffer));
 }
 
-inline auto connection::send(std::span<std::byte> buffer) -> io::rw_awaiter {
+inline auto connection::send(std::span<const std::byte> buffer) -> io::rw_awaiter<io::Kind::Send> {
     return io::send(*m_ring, m_fd, buffer);
 }
 
-inline auto connection::send(std::string_view buffer) -> io::rw_awaiter {
-    return io::send(*m_ring, m_fd, buffer);
+inline auto connection::send(std::string_view buffer) -> io::rw_awaiter<io::Kind::Send> {
+    return send(std::as_bytes(std::span{buffer}));
 }
 
 inline void connection::shutdown() const {

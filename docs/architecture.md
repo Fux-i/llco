@@ -136,7 +136,9 @@ const int winner = co_await first->wait();
 
 不做组合器的理由：`when_all` 只是 latch 的三行样板，factory 形态还会限制"子任务由别人提交"的场景；`when_any` 的难点是共享状态寿命，做成组件反而掩盖了"剩余任务还在跑"的事实。等以后有取消机制，`when_any` 才有"取消未完成任务"的实质工作，那时再考虑组件化。
 
-## 网络层（M12）
+## 网络层
+
+### M12：TCP 连接
 
 一条连接 = 一个 detached 协程：`accept` 拿到 fd → `recv`/`send` 循环 → 读回 0（EOF）或异常 → `shutdown(SHUT_WR)` → `close`。`accept_loop` 自己也是协程，每接一个连接就提交一个回显任务。调用点用的是两个轻量封装（`net::connection` / `net::listener`），`io::` 层仍然只认显式 `ring&`。
 
@@ -153,6 +155,15 @@ const int winner = co_await first->wait();
 
 代价与边界：acceptor 单线程且与 engine 0 共用线程；任务可能在同一 engine 或其它 engine 首次执行，入队与唤醒开销取决于实际路径。共享队列满时按 ADR-0004 拒绝提交，调用方仍须处理原始 fd 的所有权。关停取消 listener 后，仍有未完成 recv 的连接会让 `stop()` 等待；只悬挂在 event 上的任务则不保证等完。trace 里的 accept 与 echo 可能位于同一条轨道。
 
+### UDP 数据报
+
+[`net::udp_socket`](../include/llco/net/udp.decl.hpp) 默认使用当前 engine 的 ring，在 engine 外构造时显式传入 `io::ring &`。构造只创建 IPv4 socket；需要固定本地地址时调用 `bind`，端口填 0 由内核分配。创建和绑定失败抛出 `std::system_error`，异步操作通过 `std::expected` 返回错误。
+
+- **固定对端**：`connect(peer)` 设置默认对端并限制接收来源，随后用 `send` 和 `recv`。与 TCP 共用的 `connect` 借用地址，调用方须保留地址直到操作完成。
+- **逐包指定对端**：`send_to(buffer, peer)` 复制地址；`recv_from(buffer)` 返回 `io::datagram{size, peer}`，内容留在调用方的缓冲区。所有收发缓冲区都须保留到操作完成。
+- **报文边界**：一次收发对应一条数据报，长度为 0 也有效。两种接收分别用 `recv` 和 `recvmsg`，均传入 `MSG_TRUNC` 获取原始长度。超过缓冲区时返回 `EMSGSIZE`，该报文已消费，下一次接收会读下一条。
+- **关停**：在 ring 所属线程上调用 `cancel()`，并等所有操作完成再销毁 socket。[回显示例](../examples/udp_echo_server.cpp) 在取消前设置停止标志，避免收发恰好完成时再次挂起。
+
 ## 文件布局约定
 
 `include/llco/` 按层分目录，纯 header-only（**没有 `src/`**，CMake 里 `llco` 是 INTERFACE 库）：
@@ -167,7 +178,7 @@ include/llco/
   sync/     event.hpp  latch.hpp  sync_wait.hpp   # 基元 + 阻塞点；组合写法写在文档里
   trace/    trace.*
   io/       ring.*  op.*                  # ring 分发完成；op 是可等待操作，依赖 ring
-  net/      socket.*                      # socket 就绪帮手，不碰 io_uring
+  net/      socket.*  udp.*               # TCP 与 UDP 封装，异步操作交给 io 层
 ```
 
 五条规则：
@@ -230,7 +241,7 @@ include/llco/
 
 ## 未决与延伸（明确不做在近期）
 
-work stealing、协作式取消（`stop_token` 传播）、优先级队列、手写 MPMC 队列替换 atomic_queue、队列满时的阻塞策略、TCP 之外的网络功能。这些都不影响当前的模块边界。
+work stealing、协作式取消（`stop_token` 传播）、优先级队列、手写 MPMC 队列替换 atomic_queue、队列满时的阻塞策略、TCP 和 UDP 之外的网络功能。这些都不影响当前的模块边界。
 
 ## 已知边界
 

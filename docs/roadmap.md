@@ -549,4 +549,4 @@ $ ./build/bin/echo_server
 
 ## 延伸（不排期）
 
-work stealing、协作式取消（`stop_token` 传播）、优先级队列、手写 MPMC 队列替换 atomic_queue、队列满时的阻塞策略、P2300 兼容层、TCP 之外的网络功能。
+work stealing、协作式取消（`stop_token` 传播）、优先级队列、手写 MPMC 队列替换 atomic_queue、队列满时的阻塞策略、P2300 兼容层、TCP 和 UDP 之外的网络功能。

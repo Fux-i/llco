@@ -29,7 +29,7 @@ int main() {
 
 ## 快速开始
 
-需要 Linux（io_uring）、CMake ≥ 3.25、Ninja、liburing；编译器用 clang 22 + libc++ 或 GCC 14。
+需要 Linux（io_uring）、CMake ≥ 3.25、Ninja、liburing；编译器用 clang 22 + libc++ 或 GCC 14。liburing 头文件需提供 `io_uring_prep_sendto`，UDP `send_to` 需要内核支持在 `IORING_OP_SEND` 中指定目的地址。
 
 ```bash
 cmake --preset default
@@ -40,7 +40,8 @@ ctest --preset default
 五套构建都在 [CMakePresets.json](CMakePresets.json) 里：`default`（clang + libc++）、`asan`（ASan + UBSan）、`tsan`（ThreadSanitizer）、`trace`（打开 trace）、`gcc`（G++ 14）。示例、测试与 bench 统一输出到 `build/bin`。
 
 ```bash
-./build/bin/echo_server     # 监听 127.0.0.1:7000，可以 nc 连接上去测试
+./build/bin/echo_server      # TCP：nc 127.0.0.1 7000
+./build/bin/udp_echo_server  # UDP：nc -u 127.0.0.1 7000
 scripts/trace.sh fanout     # 生成 trace.json，可借助 ui.perfetto.dev 可视化
 ```
 

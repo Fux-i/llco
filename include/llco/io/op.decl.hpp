@@ -21,12 +21,14 @@ enum class Kind : std::uint8_t {
     Write,
     Recv,
     Send,
+    RecvDatagram,
 };
 
 // One in-flight kernel op; it lives in the awaiting frame until reap() hands it a result.
 template <Kind K>
 class [[LLCO_AWAIT_HINT]] rw_awaiter : public completion {
-    using Byte = std::conditional_t<K == Kind::Read || K == Kind::Recv, std::byte, const std::byte>;
+    using Byte =
+        std::conditional_t<K == Kind::Write || K == Kind::Send, const std::byte, std::byte>;
 
     ring         *m_ring;
     Byte         *m_buffer;
@@ -136,6 +138,10 @@ auto write(ring &owner, int fd, std::span<const std::byte> buffer,
 
 // Reads from a socket; a closed peer reads as zero bytes, not as an error.
 auto recv(ring &owner, int fd, std::span<std::byte> buffer) -> rw_awaiter<Kind::Recv>;
+
+// Receives one datagram; a truncated packet is consumed and reported as EMSGSIZE.
+auto recv_datagram(ring &owner, int fd,
+                   std::span<std::byte> buffer) -> rw_awaiter<Kind::RecvDatagram>;
 
 // Writes to a socket; MSG_NOSIGNAL is always set, so a dead peer is EPIPE and never a signal.
 auto send(ring &owner, int fd, std::span<const std::byte> buffer) -> rw_awaiter<Kind::Send>;

@@ -31,6 +31,8 @@ inline void rw_awaiter<K>::await_suspend(std::coroutine_handle<> handle) {
         ::io_uring_prep_write(sqe, m_fd, m_buffer, m_len, m_offset);
     else if constexpr (K == Kind::Recv)
         ::io_uring_prep_recv(sqe, m_fd, m_buffer, m_len, 0);
+    else if constexpr (K == Kind::RecvDatagram)
+        ::io_uring_prep_recv(sqe, m_fd, m_buffer, m_len, MSG_TRUNC);
     else
         ::io_uring_prep_send(sqe, m_fd, m_buffer, m_len, MSG_NOSIGNAL);
     ::io_uring_sqe_set_data(sqe, static_cast<completion *>(this));
@@ -42,6 +44,10 @@ inline auto rw_awaiter<K>::await_resume() const noexcept
     -> std::expected<std::size_t, std::error_code> {
     if (m_result < 0)
         return std::unexpected{std::error_code{-m_result, std::system_category()}};
+    if constexpr (K == Kind::RecvDatagram) {
+        if (static_cast<unsigned>(m_result) > m_len)
+            return std::unexpected{std::error_code{EMSGSIZE, std::system_category()}};
+    }
     return static_cast<std::size_t>(m_result);
 }
 
@@ -56,6 +62,11 @@ inline auto write(ring &owner, int fd, std::span<const std::byte> buffer,
 }
 
 inline auto recv(ring &owner, int fd, std::span<std::byte> buffer) -> rw_awaiter<Kind::Recv> {
+    return {owner, fd, buffer, 0};
+}
+
+inline auto recv_datagram(ring &owner, int fd,
+                          std::span<std::byte> buffer) -> rw_awaiter<Kind::RecvDatagram> {
     return {owner, fd, buffer, 0};
 }
 

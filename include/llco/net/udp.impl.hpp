@@ -1,0 +1,69 @@
+#pragma once
+
+#include <llco/net/udp.decl.hpp>
+
+#include <cerrno>
+#include <system_error>
+#include <utility>
+
+#include <sys/socket.h>
+#include <unistd.h>
+
+namespace llco::net {
+
+inline udp_socket::udp_socket() : udp_socket{current_engine()->ring()} {}
+
+inline udp_socket::udp_socket(io::ring &ring)
+    : m_ring{&ring}, m_fd{::socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0)} {
+    if (m_fd < 0)
+        throw std::system_error{errno, std::system_category(), "socket"};
+}
+
+inline udp_socket::udp_socket(udp_socket &&other) noexcept
+    : m_ring{other.m_ring}, m_fd{std::exchange(other.m_fd, -1)} {}
+
+inline udp_socket::~udp_socket() {
+    if (m_fd >= 0)
+        ::close(m_fd);
+}
+
+inline void udp_socket::bind(::sockaddr_in address) const {
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast): sockaddr_in is a sockaddr
+    if (::bind(m_fd, reinterpret_cast<const ::sockaddr *>(&address), sizeof address) != 0)
+        throw std::system_error{errno, std::system_category(), "bind"};
+}
+
+inline auto udp_socket::connect(const ::sockaddr_in &peer) -> io::connect_awaiter {
+    return io::connect(*m_ring, m_fd, peer);
+}
+
+inline auto udp_socket::recv(std::span<std::byte> buffer)
+    -> io::rw_awaiter<io::Kind::RecvDatagram> {
+    return io::recv_datagram(*m_ring, m_fd, buffer);
+}
+
+inline auto udp_socket::recv(std::span<char> buffer) -> io::rw_awaiter<io::Kind::RecvDatagram> {
+    return recv(std::as_writable_bytes(buffer));
+}
+
+inline auto udp_socket::send(std::span<const std::byte> buffer) -> io::rw_awaiter<io::Kind::Send> {
+    return io::send(*m_ring, m_fd, buffer);
+}
+
+inline auto udp_socket::send(std::string_view buffer) -> io::rw_awaiter<io::Kind::Send> {
+    return send(std::as_bytes(std::span{buffer}));
+}
+
+inline auto udp_socket::cancel() -> io::cancel_awaiter {
+    return io::cancel(*m_ring, m_fd);
+}
+
+inline auto udp_socket::port() const -> std::uint16_t {
+    return local_port(m_fd);
+}
+
+inline auto udp_socket::fd() const noexcept -> int {
+    return m_fd;
+}
+
+} // namespace llco::net

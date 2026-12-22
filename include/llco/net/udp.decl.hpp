@@ -1,0 +1,51 @@
+#pragma once
+
+#include <llco/net/socket.decl.hpp>
+
+#include <cstdint>
+#include <span>
+#include <string_view>
+
+namespace llco::net {
+
+// Owns one IPv4 datagram socket. Finish all pending operations before destruction.
+class udp_socket {
+    io::ring *m_ring;
+    int       m_fd;
+
+  public:
+    // Uses the current engine's ring; only valid on an engine thread.
+    udp_socket();
+
+    // Opens an unbound socket on the given ring.
+    explicit udp_socket(io::ring &ring);
+    udp_socket(udp_socket &&other) noexcept;
+    ~udp_socket();
+    udp_socket(const udp_socket &)                     = delete;
+    auto operator=(const udp_socket &) -> udp_socket & = delete;
+    auto operator=(udp_socket &&) -> udp_socket      & = delete;
+
+    // Binds a local address; port zero lets the kernel choose.
+    void bind(::sockaddr_in address) const;
+
+    // Sets the default peer; the address must outlive the operation.
+    auto connect(const ::sockaddr_in &peer) -> io::connect_awaiter;
+
+    // Receives one datagram, including empty ones; truncation returns EMSGSIZE.
+    auto recv(std::span<std::byte> buffer) -> io::rw_awaiter<io::Kind::RecvDatagram>;
+    auto recv(std::span<char> buffer) -> io::rw_awaiter<io::Kind::RecvDatagram>;
+
+    // Sends one datagram to the default peer.
+    auto send(std::span<const std::byte> buffer) -> io::rw_awaiter<io::Kind::Send>;
+    auto send(std::string_view buffer) -> io::rw_awaiter<io::Kind::Send>;
+
+    // Cancels all pending operations on this socket.
+    auto cancel() -> io::cancel_awaiter;
+
+    auto port() const -> std::uint16_t;
+    auto fd() const noexcept -> int;
+};
+
+} // namespace llco::net
+
+#include <llco/net/udp.impl.hpp>

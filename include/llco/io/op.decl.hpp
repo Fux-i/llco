@@ -13,6 +13,8 @@
 #include <type_traits>
 
 #include <netinet/in.h>
+#include <sys/socket.h>
+#include <sys/uio.h>
 
 namespace llco::io {
 
@@ -47,6 +49,46 @@ class [[LLCO_AWAIT_HINT]] rw_awaiter : public completion {
 
     // Bytes transferred; a kernel error comes back as an error_code, not a throw.
     auto await_resume() const noexcept -> std::expected<std::size_t, std::error_code>;
+};
+
+// The payload stays in the caller's receive buffer.
+struct datagram {
+    std::size_t   size;
+    ::sockaddr_in peer;
+};
+
+// The destination is copied so a temporary address can be used before suspension.
+class [[LLCO_AWAIT_HINT]] send_to_awaiter : public completion {
+    ring                      *m_ring;
+    int                        m_fd;
+    std::span<const std::byte> m_buffer;
+    ::sockaddr_in              m_peer;
+
+  public:
+    send_to_awaiter(ring &owner, int fd, std::span<const std::byte> buffer,
+                    ::sockaddr_in peer) noexcept;
+    CLASS_NO_COPY_MOVE(send_to_awaiter);
+
+    auto await_ready() const noexcept -> bool;
+    void await_suspend(std::coroutine_handle<> handle);
+    auto await_resume() const noexcept -> std::expected<std::size_t, std::error_code>;
+};
+
+// recvmsg writes the source address into this frame.
+class [[LLCO_AWAIT_HINT]] recv_from_awaiter : public completion {
+    ring         *m_ring;
+    int           m_fd;
+    ::sockaddr_in m_peer{};
+    ::iovec       m_iov;
+    ::msghdr      m_msg{};
+
+  public:
+    recv_from_awaiter(ring &owner, int fd, std::span<std::byte> buffer) noexcept;
+    CLASS_NO_COPY_MOVE(recv_from_awaiter);
+
+    auto await_ready() const noexcept -> bool;
+    void await_suspend(std::coroutine_handle<> handle);
+    auto await_resume() const noexcept -> std::expected<datagram, std::error_code>;
 };
 
 // One accepted connection; await_resume hands back the new socket.
@@ -145,6 +187,13 @@ auto recv_datagram(ring &owner, int fd,
 
 // Writes to a socket; MSG_NOSIGNAL is always set, so a dead peer is EPIPE and never a signal.
 auto send(ring &owner, int fd, std::span<const std::byte> buffer) -> rw_awaiter<Kind::Send>;
+
+// Sends a datagram to an explicit IPv4 peer.
+auto send_to(ring &owner, int fd, std::span<const std::byte> buffer,
+             ::sockaddr_in peer) -> send_to_awaiter;
+
+// Receives one datagram and its source address.
+auto recv_from(ring &owner, int fd, std::span<std::byte> buffer) -> recv_from_awaiter;
 
 // Accepts one connection on a listening socket; the new socket is non-blocking, close-on-exec.
 auto accept(ring &owner, int listener) -> accept_awaiter;

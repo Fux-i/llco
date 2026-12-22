@@ -54,6 +54,24 @@ inline auto udp_socket::send(std::string_view buffer) -> io::rw_awaiter<io::Kind
     return send(std::as_bytes(std::span{buffer}));
 }
 
+inline auto udp_socket::recv_from(std::span<std::byte> buffer) -> io::recv_from_awaiter {
+    return io::recv_from(*m_ring, m_fd, buffer);
+}
+
+inline auto udp_socket::recv_from(std::span<char> buffer) -> io::recv_from_awaiter {
+    return recv_from(std::as_writable_bytes(buffer));
+}
+
+inline auto udp_socket::send_to(std::span<const std::byte> buffer,
+                                ::sockaddr_in              peer) -> io::send_to_awaiter {
+    return io::send_to(*m_ring, m_fd, buffer, peer);
+}
+
+inline auto udp_socket::send_to(std::string_view buffer,
+                                ::sockaddr_in    peer) -> io::send_to_awaiter {
+    return send_to(std::as_bytes(std::span{buffer}), peer);
+}
+
 inline auto udp_socket::cancel() -> io::cancel_awaiter {
     return io::cancel(*m_ring, m_fd);
 }

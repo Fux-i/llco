@@ -39,6 +39,14 @@ class udp_socket {
     auto send(std::span<const std::byte> buffer) -> io::rw_awaiter<io::Kind::Send>;
     auto send(std::string_view buffer) -> io::rw_awaiter<io::Kind::Send>;
 
+    // Receives one datagram and its source; truncation returns EMSGSIZE.
+    auto recv_from(std::span<std::byte> buffer) -> io::recv_from_awaiter;
+    auto recv_from(std::span<char> buffer) -> io::recv_from_awaiter;
+
+    // Sends one datagram to a specific peer; the awaiter owns the address.
+    auto send_to(std::span<const std::byte> buffer, ::sockaddr_in peer) -> io::send_to_awaiter;
+    auto send_to(std::string_view buffer, ::sockaddr_in peer) -> io::send_to_awaiter;
+
     // Cancels all pending operations on this socket.
     auto cancel() -> io::cancel_awaiter;
 

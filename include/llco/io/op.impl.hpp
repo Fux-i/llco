@@ -74,6 +74,69 @@ inline auto send(ring &owner, int fd, std::span<const std::byte> buffer) -> rw_a
     return {owner, fd, buffer, 0};
 }
 
+inline send_to_awaiter::send_to_awaiter(ring &owner, int fd, std::span<const std::byte> buffer,
+                                        ::sockaddr_in peer) noexcept
+    : m_ring{&owner}, m_fd{fd}, m_buffer{buffer}, m_peer{peer} {}
+
+inline auto send_to_awaiter::await_ready() const noexcept -> bool {
+    return false;
+}
+
+inline void send_to_awaiter::await_suspend(std::coroutine_handle<> handle) {
+    auto       *sqe  = m_ring->next_sqe();
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast): sockaddr_in is a sockaddr
+    const auto *peer = reinterpret_cast<const ::sockaddr *>(&m_peer);
+    ::io_uring_prep_sendto(sqe, m_fd, m_buffer.data(), m_buffer.size(), MSG_NOSIGNAL, peer,
+                           sizeof m_peer);
+    ::io_uring_sqe_set_data(sqe, static_cast<completion *>(this));
+    track(*m_ring, handle);
+}
+
+inline auto send_to_awaiter::await_resume() const noexcept
+    -> std::expected<std::size_t, std::error_code> {
+    if (m_result < 0)
+        return std::unexpected{std::error_code{-m_result, std::system_category()}};
+    return static_cast<std::size_t>(m_result);
+}
+
+inline recv_from_awaiter::recv_from_awaiter(ring &owner, int fd,
+                                            std::span<std::byte> buffer) noexcept
+    : m_ring{&owner}, m_fd{fd}, m_iov{.iov_base = buffer.data(), .iov_len = buffer.size()} {}
+
+inline auto recv_from_awaiter::await_ready() const noexcept -> bool {
+    return false;
+}
+
+inline void recv_from_awaiter::await_suspend(std::coroutine_handle<> handle) {
+    m_msg.msg_name    = &m_peer;
+    m_msg.msg_namelen = sizeof m_peer;
+    m_msg.msg_iov     = &m_iov;
+    m_msg.msg_iovlen  = 1;
+    auto *sqe         = m_ring->next_sqe();
+    ::io_uring_prep_recvmsg(sqe, m_fd, &m_msg, MSG_TRUNC);
+    ::io_uring_sqe_set_data(sqe, static_cast<completion *>(this));
+    track(*m_ring, handle);
+}
+
+inline auto recv_from_awaiter::await_resume() const noexcept
+    -> std::expected<datagram, std::error_code> {
+    if (m_result < 0)
+        return std::unexpected{std::error_code{-m_result, std::system_category()}};
+    const auto size = static_cast<std::size_t>(m_result);
+    if (size > m_iov.iov_len)
+        return std::unexpected{std::error_code{EMSGSIZE, std::system_category()}};
+    return datagram{.size = size, .peer = m_peer};
+}
+
+inline auto send_to(ring &owner, int fd, std::span<const std::byte> buffer,
+                    ::sockaddr_in peer) -> send_to_awaiter {
+    return {owner, fd, buffer, peer};
+}
+
+inline auto recv_from(ring &owner, int fd, std::span<std::byte> buffer) -> recv_from_awaiter {
+    return {owner, fd, buffer};
+}
+
 inline accept_awaiter::accept_awaiter(ring &owner, int listener) noexcept
     : m_ring{&owner}, m_listener{listener} {}
 

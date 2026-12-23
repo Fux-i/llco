@@ -13,6 +13,8 @@
 #include <system_error>
 #include <utility>
 
+#include <sys/socket.h>
+
 using namespace llco;
 
 namespace {
@@ -199,6 +201,38 @@ TEST_F(udp, move_transfers_ownership) {
     EXPECT_EQ(original.fd(), -1);
     EXPECT_EQ(moved.fd(), fd);
     EXPECT_EQ(moved.port(), port);
+}
+
+TEST_F(udp, ipv4_address) {
+    constexpr auto port    = std::uint16_t{9000};
+    const auto     group   = ::in_addr{.s_addr = htonl(0xEFFF0001U)};
+    const auto     address = net::ipv4(group, port);
+    EXPECT_EQ(address.sin_family, AF_INET);
+    EXPECT_EQ(address.sin_port, htons(port));
+    EXPECT_EQ(address.sin_addr.s_addr, group.s_addr);
+    EXPECT_EQ(net::ipv4({}, port).sin_addr.s_addr, INADDR_ANY);
+    expect_peer(net::loopback(port), port);
+}
+
+TEST_F(udp, multicast_sender_options) {
+    const net::udp_socket sender{scheduler::engine_at(0).ring()};
+    constexpr auto        ttl   = std::uint8_t{42};
+    const auto            local = net::loopback(0).sin_addr;
+    sender.multicast_interface(local);
+    sender.multicast_ttl(ttl);
+    sender.multicast_loop(false);
+
+    ::in_addr   interface{};
+    ::socklen_t length = sizeof interface;
+    ASSERT_EQ(::getsockopt(sender.fd(), IPPROTO_IP, IP_MULTICAST_IF, &interface, &length), 0);
+    EXPECT_EQ(interface.s_addr, local.s_addr);
+
+    int value = 0;
+    length    = sizeof value;
+    ASSERT_EQ(::getsockopt(sender.fd(), IPPROTO_IP, IP_MULTICAST_TTL, &value, &length), 0);
+    EXPECT_EQ(value, ttl);
+    ASSERT_EQ(::getsockopt(sender.fd(), IPPROTO_IP, IP_MULTICAST_LOOP, &value, &length), 0);
+    EXPECT_EQ(value, 0);
 }
 
 } // namespace

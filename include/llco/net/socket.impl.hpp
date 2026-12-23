@@ -11,12 +11,16 @@
 
 namespace llco::net {
 
-inline auto loopback(std::uint16_t port) -> ::sockaddr_in {
+inline auto ipv4(::in_addr address, std::uint16_t port) noexcept -> ::sockaddr_in {
     return ::sockaddr_in{
         .sin_family = AF_INET,
         .sin_port   = htons(port),
-        .sin_addr   = {.s_addr = htonl(INADDR_LOOPBACK)},
+        .sin_addr   = address,
     };
+}
+
+inline auto loopback(std::uint16_t port) -> ::sockaddr_in {
+    return ipv4({.s_addr = htonl(INADDR_LOOPBACK)}, port);
 }
 
 inline auto tcp_socket() -> int {

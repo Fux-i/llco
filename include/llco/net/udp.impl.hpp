@@ -33,6 +33,23 @@ inline void udp_socket::bind(::sockaddr_in address) const {
         throw std::system_error{errno, std::system_category(), "bind"};
 }
 
+inline void udp_socket::set_option(int level, int option, const auto &value) const {
+    if (::setsockopt(m_fd, level, option, &value, sizeof value) != 0)
+        throw std::system_error{errno, std::system_category(), "setsockopt"};
+}
+
+inline void udp_socket::multicast_interface(::in_addr interface) const {
+    set_option(IPPROTO_IP, IP_MULTICAST_IF, interface);
+}
+
+inline void udp_socket::multicast_ttl(std::uint8_t ttl) const {
+    set_option(IPPROTO_IP, IP_MULTICAST_TTL, ttl);
+}
+
+inline void udp_socket::multicast_loop(bool enabled) const {
+    set_option(IPPROTO_IP, IP_MULTICAST_LOOP, int{enabled});
+}
+
 inline auto udp_socket::connect(const ::sockaddr_in &peer) -> io::connect_awaiter {
     return io::connect(*m_ring, m_fd, peer);
 }

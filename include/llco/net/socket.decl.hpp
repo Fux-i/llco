@@ -23,6 +23,9 @@ auto local_port(int fd) -> std::uint16_t;
 // An unconnected loopback socket, non-blocking and close-on-exec.
 auto tcp_socket() -> int;
 
+// Combines a network-order IPv4 address with a host-order port.
+auto ipv4(::in_addr address, std::uint16_t port) noexcept -> ::sockaddr_in;
+
 // The loopback address of a listener, for io::connect.
 auto loopback(std::uint16_t port) -> ::sockaddr_in;
 

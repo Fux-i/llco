@@ -13,6 +13,9 @@ class udp_socket {
     io::ring *m_ring;
     int       m_fd;
 
+    // Applies a socket option or throws on configuration failure.
+    void set_option(int level, int option, const auto &value) const;
+
   public:
     // Uses the current engine's ring; only valid on an engine thread.
     udp_socket();
@@ -27,6 +30,15 @@ class udp_socket {
 
     // Binds a local address; port zero lets the kernel choose.
     void bind(::sockaddr_in address) const;
+
+    // Selects the outgoing multicast interface; {} restores routing by the kernel.
+    void multicast_interface(::in_addr interface) const;
+
+    // Sets the hop limit for outgoing multicast datagrams.
+    void multicast_ttl(std::uint8_t ttl) const;
+
+    // Controls delivery of outgoing multicast to local receivers.
+    void multicast_loop(bool enabled) const;
 
     // Sets the default peer; the address must outlive the operation.
     auto connect(const ::sockaddr_in &peer) -> io::connect_awaiter;

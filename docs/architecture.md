@@ -164,6 +164,35 @@ const int winner = co_await first->wait();
 - **报文边界**：一次收发对应一条数据报，长度为 0 也有效。两种接收分别用 `recv` 和 `recvmsg`，均传入 `MSG_TRUNC` 获取原始长度。超过缓冲区时返回 `EMSGSIZE`，该报文已消费，下一次接收会读下一条。
 - **关停**：在 ring 所属线程上调用 `cancel()`，并等所有操作完成再销毁 socket。[回显示例](../examples/udp_echo_server.cpp) 在取消前设置停止标志，避免收发恰好完成时再次挂起。
 
+#### IPv4 组播（ASM）
+
+收发共用 `udp_socket`。`net::ipv4` 接受网络字节序的 `in_addr` 和主机字节序的端口。以下代码在 engine 上运行，使用回环网卡；`inet_addr` 由 `<arpa/inet.h>` 提供。
+
+```cpp
+const in_addr group{.s_addr = inet_addr("239.255.0.1")};
+const auto local = net::loopback(0).sin_addr;
+
+net::udp_socket receiver;
+receiver.reuse_address(true);
+receiver.bind(net::ipv4({}, 9000));
+receiver.join_group(group, local);
+
+net::udp_socket sender;
+sender.multicast_interface(local);
+sender.multicast_ttl(1);
+sender.multicast_loop(true);
+if (co_await sender.send_to("hello", net::ipv4(group, 9000))) {
+    std::array<char, 64> buffer{};
+    if (auto packet = co_await receiver.recv_from(buffer))
+        std::println("{} bytes", packet->size);
+}
+receiver.leave_group(group, local);
+```
+
+同端口的接收者都要在 `bind` 前开启 `reuse_address`。一个 socket 可加入多个组；加组和退组使用相同的网卡地址，省略时由内核选择。发送端无需加组，出口网卡、TTL 和本机回环单独配置。
+
+配置方法同步执行，失败抛出 `std::system_error`。`join_group` 先关闭 Linux 的 `IP_MULTICAST_ALL`，使通配地址绑定的 socket 只接收自己订阅的组播流量。若随后加组失败，该选项仍保持关闭。退组不会清空已排队的报文，关闭 socket 时内核清理剩余订阅。
+
 ## 文件布局约定
 
 `include/llco/` 按层分目录，纯 header-only（**没有 `src/`**，CMake 里 `llco` 是 INTERFACE 库）：

@@ -27,6 +27,10 @@ inline udp_socket::~udp_socket() {
         ::close(m_fd);
 }
 
+inline void udp_socket::reuse_address(bool enabled) const {
+    set_option(SOL_SOCKET, SO_REUSEADDR, int{enabled});
+}
+
 inline void udp_socket::bind(::sockaddr_in address) const {
     // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast): sockaddr_in is a sockaddr
     if (::bind(m_fd, reinterpret_cast<const ::sockaddr *>(&address), sizeof address) != 0)
@@ -36,6 +40,18 @@ inline void udp_socket::bind(::sockaddr_in address) const {
 inline void udp_socket::set_option(int level, int option, const auto &value) const {
     if (::setsockopt(m_fd, level, option, &value, sizeof value) != 0)
         throw std::system_error{errno, std::system_category(), "setsockopt"};
+}
+
+inline void udp_socket::join_group(::in_addr group, ::in_addr interface) const {
+    // Wildcard binds otherwise receive groups joined by other sockets on this host.
+    set_option(IPPROTO_IP, IP_MULTICAST_ALL, 0);
+    set_option(IPPROTO_IP, IP_ADD_MEMBERSHIP,
+               ::ip_mreq{.imr_multiaddr = group, .imr_interface = interface});
+}
+
+inline void udp_socket::leave_group(::in_addr group, ::in_addr interface) const {
+    set_option(IPPROTO_IP, IP_DROP_MEMBERSHIP,
+               ::ip_mreq{.imr_multiaddr = group, .imr_interface = interface});
 }
 
 inline void udp_socket::multicast_interface(::in_addr interface) const {

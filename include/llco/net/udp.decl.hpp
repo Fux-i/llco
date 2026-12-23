@@ -28,8 +28,17 @@ class udp_socket {
     auto operator=(const udp_socket &) -> udp_socket & = delete;
     auto operator=(udp_socket &&) -> udp_socket      & = delete;
 
+    // Enable before bind when multiple receivers share a local port.
+    void reuse_address(bool enabled) const;
+
     // Binds a local address; port zero lets the kernel choose.
     void bind(::sockaddr_in address) const;
+
+    // Joins an IPv4 group on the given interface; {} lets the kernel choose.
+    void join_group(::in_addr group, ::in_addr interface = {}) const;
+
+    // Leaves one membership without discarding queued packets.
+    void leave_group(::in_addr group, ::in_addr interface = {}) const;
 
     // Selects the outgoing multicast interface; {} restores routing by the kernel.
     void multicast_interface(::in_addr interface) const;

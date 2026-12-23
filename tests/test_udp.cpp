@@ -13,6 +13,8 @@
 #include <system_error>
 #include <utility>
 
+#include <arpa/inet.h>
+#include <poll.h>
 #include <sys/socket.h>
 
 using namespace llco;
@@ -203,29 +205,31 @@ TEST_F(udp, move_transfers_ownership) {
     EXPECT_EQ(moved.port(), port);
 }
 
+const ::in_addr GROUP_A{.s_addr = ::inet_addr("239.255.0.1")};
+const ::in_addr GROUP_B{.s_addr = ::inet_addr("239.255.0.2")};
+const ::in_addr LOCAL{.s_addr = ::inet_addr("127.0.0.1")};
+
 TEST_F(udp, ipv4_address) {
     constexpr auto port    = std::uint16_t{9000};
-    const auto     group   = ::in_addr{.s_addr = htonl(0xEFFF0001U)};
-    const auto     address = net::ipv4(group, port);
+    const auto     address = net::ipv4(GROUP_A, port);
     EXPECT_EQ(address.sin_family, AF_INET);
     EXPECT_EQ(address.sin_port, htons(port));
-    EXPECT_EQ(address.sin_addr.s_addr, group.s_addr);
+    EXPECT_EQ(address.sin_addr.s_addr, GROUP_A.s_addr);
     EXPECT_EQ(net::ipv4({}, port).sin_addr.s_addr, INADDR_ANY);
     expect_peer(net::loopback(port), port);
 }
 
 TEST_F(udp, multicast_sender_options) {
     const net::udp_socket sender{scheduler::engine_at(0).ring()};
-    constexpr auto        ttl   = std::uint8_t{42};
-    const auto            local = net::loopback(0).sin_addr;
-    sender.multicast_interface(local);
+    constexpr auto        ttl = std::uint8_t{42};
+    sender.multicast_interface(LOCAL);
     sender.multicast_ttl(ttl);
     sender.multicast_loop(false);
 
     ::in_addr   interface{};
     ::socklen_t length = sizeof interface;
     ASSERT_EQ(::getsockopt(sender.fd(), IPPROTO_IP, IP_MULTICAST_IF, &interface, &length), 0);
-    EXPECT_EQ(interface.s_addr, local.s_addr);
+    EXPECT_EQ(interface.s_addr, LOCAL.s_addr);
 
     int value = 0;
     length    = sizeof value;
@@ -233,6 +237,95 @@ TEST_F(udp, multicast_sender_options) {
     EXPECT_EQ(value, ttl);
     ASSERT_EQ(::getsockopt(sender.fd(), IPPROTO_IP, IP_MULTICAST_LOOP, &value, &length), 0);
     EXPECT_EQ(value, 0);
+}
+
+// Keep multicast traffic on the loopback interface.
+task<> multicast(::sockaddr_in destination, std::string_view payload) {
+    net::udp_socket sender;
+    sender.multicast_interface(LOCAL);
+    EXPECT_EQ((co_await sender.send_to(payload, destination)).value(), payload.size());
+}
+
+// Wait on the test thread so a missing packet cannot stall the engine.
+void expect_packet(net::udp_socket &receiver, std::string_view expected) {
+    constexpr int timeout_ms = 1000;
+    ::pollfd      fd{.fd = receiver.fd(), .events = POLLIN};
+    ASSERT_EQ(::poll(&fd, 1, timeout_ms), 1);
+    ASSERT_NE(fd.revents & POLLIN, 0);
+    auto receive = [](net::udp_socket *socket, std::string_view payload) -> task<> {
+        std::array<char, CHUNK> buffer{};
+        const auto              packet = (co_await socket->recv_from(buffer)).value();
+        EXPECT_EQ(std::string_view(buffer.data(), packet.size), payload);
+    };
+    sync_run(receive(&receiver, expected));
+}
+
+TEST_F(udp, multicast_round_trip) {
+    net::udp_socket receiver{scheduler::engine_at(0).ring()};
+    receiver.bind(net::ipv4({}, 0));
+    receiver.join_group(GROUP_A, LOCAL);
+    sync_run(multicast(net::ipv4(GROUP_A, receiver.port()), "hello"));
+    expect_packet(receiver, "hello");
+}
+
+// Bind both receivers to one ephemeral port.
+void bind_pair(const net::udp_socket &a, const net::udp_socket &b) {
+    a.reuse_address(true);
+    b.reuse_address(true);
+    a.bind(net::ipv4({}, 0));
+    b.bind(net::ipv4({}, a.port()));
+}
+
+TEST_F(udp, multicast_multiple_receivers) {
+    auto           &ring = scheduler::engine_at(0).ring();
+    net::udp_socket a{ring};
+    net::udp_socket b{ring};
+    bind_pair(a, b);
+    a.join_group(GROUP_A, LOCAL);
+    b.join_group(GROUP_A, LOCAL);
+    sync_run(multicast(net::ipv4(GROUP_A, a.port()), "both"));
+    expect_packet(a, "both");
+    expect_packet(b, "both");
+}
+
+TEST_F(udp, multicast_group_isolation) {
+    auto           &ring = scheduler::engine_at(0).ring();
+    net::udp_socket a{ring};
+    net::udp_socket b{ring};
+    bind_pair(a, b);
+    a.join_group(GROUP_A, LOCAL);
+    b.join_group(GROUP_B, LOCAL);
+    sync_run(multicast(net::ipv4(GROUP_A, a.port()), "first"));
+    expect_packet(a, "first");
+    sync_run(multicast(net::ipv4(GROUP_B, b.port()), "second"));
+    expect_packet(b, "second");
+    sync_run(multicast(net::ipv4(GROUP_A, a.port()), "third"));
+    expect_packet(a, "third");
+}
+
+TEST_F(udp, multicast_leave_group) {
+    auto           &ring = scheduler::engine_at(0).ring();
+    net::udp_socket a{ring};
+    net::udp_socket b{ring};
+    bind_pair(a, b);
+    a.join_group(GROUP_A, LOCAL);
+    a.join_group(GROUP_B, LOCAL);
+    b.join_group(GROUP_A, LOCAL);
+    const auto first = net::ipv4(GROUP_A, a.port());
+    sync_run(multicast(first, "before"));
+    expect_packet(a, "before");
+    expect_packet(b, "before");
+
+    a.leave_group(GROUP_A, LOCAL);
+    sync_run(multicast(first, "after"));
+    expect_packet(b, "after");
+    sync_run(multicast(net::ipv4(GROUP_B, a.port()), "kept"));
+    expect_packet(a, "kept");
+}
+
+TEST_F(udp, multicast_invalid_group) {
+    const net::udp_socket receiver{scheduler::engine_at(0).ring()};
+    EXPECT_THROW(receiver.join_group(LOCAL), std::system_error);
 }
 
 } // namespace

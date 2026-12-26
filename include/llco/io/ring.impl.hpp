@@ -57,9 +57,12 @@ inline auto ring::sq_pending() const noexcept -> unsigned {
 }
 
 inline auto ring::reap() -> std::size_t {
-    ::io_uring_cqe *cqe  = nullptr;
-    std::size_t     seen = 0;
-    while (::io_uring_peek_cqe(&m_ring, &cqe) == 0) {
+    ::io_uring_cqe *cqe = nullptr;
+    if (::io_uring_peek_cqe(&m_ring, &cqe) != 0)
+        return 0;
+    const auto  ready = pending();
+    std::size_t seen  = 0;
+    do {
         const int result = cqe->res;
         auto     *op     = static_cast<completion *>(::io_uring_cqe_get_data(cqe));
         ::io_uring_cqe_seen(&m_ring, cqe); // before resuming: the frame may be gone afterwards
@@ -69,7 +72,8 @@ inline auto ring::reap() -> std::size_t {
             op->m_handle.resume();
         }
         ++seen;
-    }
+        // Peek even at the limit so liburing can flush overflow before the engine sleeps.
+    } while (::io_uring_peek_cqe(&m_ring, &cqe) == 0 && seen < ready);
     m_completions.fetch_add(seen, std::memory_order_relaxed);
     return seen;
 }

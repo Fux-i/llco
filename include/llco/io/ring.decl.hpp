@@ -50,8 +50,7 @@ class ring {
     [[LLCO_DISCARD_HINT]]
     auto sq_pending() const noexcept -> unsigned;
 
-    // Dispatches every completion to its awaiter (user_data == nullptr means a raw op) and hands
-    // it back to the kernel; returns how many were seen.
+    // Consumes one snapshot of ready CQEs, counting raw ops too. Later arrivals wait a turn.
     auto reap() -> std::size_t;
 
     // Completions reaped so far; readable from any thread.

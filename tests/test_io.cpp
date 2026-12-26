@@ -200,6 +200,27 @@ TEST(io, two_completions_one_notification) {
     EXPECT_EQ(e.ring().completions(), 2U);
 }
 
+TEST(io, reap_processes_snapshot) {
+    io::ring r;
+    auto chain = [](io::ring *ring) -> task<> {
+        (void)co_await io::timeout(*ring, 1ms);
+        auto *sqe = ring->next_sqe();
+        ::io_uring_prep_nop(sqe);
+        ::io_uring_sqe_set_data(sqe, nullptr);
+        ring->submit();
+        EXPECT_TRUE(wait_until([&] { return ring->pending() == 1; }));
+    };
+    auto t = chain(&r);
+    t.resume();
+    r.submit();
+    ASSERT_TRUE(wait_until([&] { return r.pending() == 1; }));
+    EXPECT_EQ(r.reap(), 1U);
+    EXPECT_TRUE(t.handle().done());
+    EXPECT_EQ(r.running_io(), 0U);
+    EXPECT_EQ(r.reap(), 1U);
+    EXPECT_EQ(r.completions(), 2U);
+}
+
 TEST(io, read_completes_with_bytes) {
     io::ring           r;
     std::array<int, 2> fds{};

@@ -40,9 +40,13 @@
 
 edi 裸机上的新旧调度对照：空闲直投与共享队列、轮转基线、固定计算量、竞争与过载，附原始数据口径和复现脚本。
 
+## [bench-accept.md](bench-accept.md)
+
+TCP 持续接入：原版、CQ 快照和两种 accept 模式的短连接与长连接对照，含首次回显、调度探针、关停和逐轮结果。
+
 ## [examples/README.md](../examples/README.md)
 
-示例导航：七个示例各自演示什么、用到哪些 API、在 trace 里该看哪条轨道。
+示例导航：各个示例演示什么、用到哪些接口、在 trace 里该看哪条轨道。
 
 ## [GLOSSARY.md](../GLOSSARY.md)
 

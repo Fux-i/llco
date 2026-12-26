@@ -109,7 +109,7 @@ concept Executor = requires(E& e, std::coroutine_handle<> h) {
 - 单例与重建：`init(n)` 每次都换一套 engine（同 n 也重建），这是测试之间的归零点；`stop()` 保留 engine 对象，所以 `loop_count()` / `running_io()` 在关停后仍可读（ADR-0010）。
 - 共享队列只放未启动任务。已经开始执行的任务不会自动迁移；显式 `resume_on` 与现有 awaiter 的恢复规则保持不变。即使任务尚未启动，只要捕获了 ring 相关对象，也必须用 `submit_at` / `run_at` 固定到所属 engine。
 - `engine::load()` 采样本地队列长度，`scheduler::pending()` 采样共享队列积压且不隐式启动池；两者都不表示 in-flight 任务或 I/O 数量，也不用于判断所有任务完成。
-- 每轮最多取一个共享任务，让完成一轮本地 drain 后有机会继续提交和 reap I/O；它不提供不饿死保证。本地 drain 可以因持续补充而不返回，CQ reap 也可能持续产生工作，阻塞的用户代码同样占住执行线程。
+- 每轮最多取一个共享任务，让完成一轮本地 drain 后有机会继续提交和 reap I/O；它不提供不饿死保证。本地 drain 可以因持续补充而不返回，一次 CQ 快照内的回调也可能耗时很长，阻塞的用户代码同样占住执行线程。
 - 跨 engine 继续执行仍走 M3 的 `resume_on`：目标 engine 只是另一个满足 `Executor` 的对象。trace 里每个 engine 线程把自己的线程轨道命名为 `engine-i`，继续执行表现为同一条 `resume` 切片出现在另一条线程轨道上；不做 flow 箭头，因为 `resume_on` 的 `await_suspend` 只拿到类型擦除的句柄，够不到 promise。
 - 线程轨道命名整段包在 `#if LLCO_TRACE` 里：默认构建没有 `m_lane` 成员、没有 `set_lane`、循环里也没有那一行。
 
@@ -154,6 +154,21 @@ const int winner = co_await first->wait();
 一个 listener 在 engine 0 上，acceptor 用 `listener.accept_fd()` 拿原始 fd，将 `serve(fd)` 交给 `scheduler::submit` 的 idle handoff / 共享队列；`serve` 在目标 engine 上首次执行后才构造 `net::connection{fd}`，绑定当前 engine 的 ring。连接已绑定 ring 后不能随意跨线程，scheduler 不自动迁移它。listener 的归属与 acceptor 的放置用 `net::listener{port}` + `run_at(0, ...)` / `sync_run_at(0, ...)` 表达（ADR-0012）。不使用 `SO_REUSEPORT`，也不保证 TCP 连接均分（ADR-0008 / ADR-0015）。
 
 代价与边界：acceptor 单线程且与 engine 0 共用线程；任务可能在同一 engine 或其它 engine 首次执行，入队与唤醒开销取决于实际路径。共享队列满时按 ADR-0004 拒绝提交，调用方仍须处理原始 fd 的所有权。关停取消 listener 后，仍有未完成 recv 的连接会让 `stop()` 等待；只悬挂在 event 上的任务则不保证等完。trace 里的 accept 与 echo 可能位于同一条轨道。
+
+### TCP multishot accept
+
+`co_await listener.accept_multishot(callback)` 提交一个持续请求，返回 `std::expected<void, std::error_code>`。回调按值保存在 awaiter 中，可只移动，须能以 `int` 参数无异常调用。每个成功的 fd 带 `SOCK_NONBLOCK | SOCK_CLOEXEC`，所有权交给回调。回调在 listener 的 ring 属主线程同步运行，应尽快返回。提交连接任务失败时由回调关闭 fd。
+
+`ring::reap()` 先 peek，再记录就绪 CQE 数。每轮至多处理这个快照，后来到达的 CQE 留待下一轮，让 engine 有机会运行本地任务、共享任务和取消请求。达到上限时仍 peek 一次，让 liburing 有机会推进溢出队列。`completions()` 按实际消费的 CQE 计数，包含 raw；`running_io()` 计未结束的请求。
+
+| 非空 `user_data` 的 CQE | 处理 |
+|---|---|
+| 带 `IORING_CQE_F_MORE` | 只分发中间结果；不减 `running_io`，不恢复协程 |
+| 不带 `F_MORE` | 减一次 `running_io` 并恢复协程。multishot 的 `await_resume()` 交付最后一个有效 fd 或返回错误 |
+
+所有可能产生 `F_MORE` 的已登记请求都必须继承 `multishot_completion`。CRTP `multishot_op<Derived>` 生成恢复具体类型的函数，只有持续请求保存这个函数指针。普通 `completion` 布局不变。raw 操作仍须清空 `user_data`。
+
+库不自动重挂，也不回退到 oneshot。需要持续监听的调用者在成功终止后重新提交；关停时先在所属 engine 设置停止标志，再 `co_await listener.cancel()`，避免与最后一个成功结果竞争。取消请求和原请求各自完成，必须等原请求结束再销毁 listener。见[回显示例](../examples/multishot_echo_server.cpp)和[裸机对照](bench-accept.md)。
 
 ### UDP 数据报
 

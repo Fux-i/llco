@@ -29,7 +29,7 @@ int main() {
 
 ## 快速开始
 
-需要 Linux（io_uring）、CMake ≥ 3.25、Ninja、liburing；编译器用 clang 22 + libc++ 或 GCC 14。liburing 头文件需提供 `io_uring_prep_sendto`，UDP `send_to` 需要内核支持在 `IORING_OP_SEND` 中指定目的地址。
+需要 Linux（io_uring）、CMake ≥ 3.25、Ninja、liburing；编译器用 clang 22 + libc++ 或 GCC 14。liburing 头文件需提供 `io_uring_prep_sendto`，UDP `send_to` 需要内核支持在 `IORING_OP_SEND` 中指定目的地址。 TCP multishot accept 需要 `io_uring_prep_multishot_accept` 和支持该操作的内核；普通 `accept()` 和 `accept_fd()` 仍可独立使用。
 
 ```bash
 cmake --preset default
@@ -41,6 +41,7 @@ ctest --preset default
 
 ```bash
 ./build/bin/echo_server      # TCP：nc 127.0.0.1 7000
+./build/bin/multishot_echo_server  # TCP 持续接入，和 echo_server 任选一个运行
 ./build/bin/udp_echo_server  # UDP：nc -u 127.0.0.1 7000
 scripts/trace.sh fanout     # 生成 trace.json，可借助 ui.perfetto.dev 可视化
 ```
@@ -75,6 +76,8 @@ flowchart LR
 - [GLOSSARY.md](GLOSSARY.md) —— 术语表
 
 ## 性能
+
+TCP 建连和回显分开测：[multishot accept 与 CQ 快照的裸机对照](docs/bench-accept.md)。
 
 ### 调度策略 A/B
 

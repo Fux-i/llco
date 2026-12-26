@@ -95,6 +95,10 @@ class listener {
     // Waits for one connection and hands back the bare fd, for a caller that places it elsewhere.
     auto accept_fd() -> io::accept_awaiter;
 
+    // Transfers each fd to a synchronous callback on the listener engine until termination.
+    template <typename F>
+    auto accept_multishot(F callback) -> io::accept_multishot_awaiter<F>;
+
     // Cancels a pending accept, which completes with ECANCELED.
     auto cancel() -> io::cancel_awaiter;
 

@@ -62,11 +62,17 @@ inline auto ring::reap() -> std::size_t {
         return 0;
     const auto  ready = pending();
     std::size_t seen  = 0;
+    // NOLINTNEXTLINE(cppcoreguidelines-avoid-do-while): the first peek owns a CQE
     do {
-        const int result = cqe->res;
-        auto     *op     = static_cast<completion *>(::io_uring_cqe_get_data(cqe));
+        const int  result = cqe->res;
+        const bool more   = (cqe->flags & IORING_CQE_F_MORE) != 0;
+        auto      *op     = static_cast<completion *>(::io_uring_cqe_get_data(cqe));
         ::io_uring_cqe_seen(&m_ring, cqe); // before resuming: the frame may be gone afterwards
-        if (op != nullptr) {
+        if (op != nullptr && more) {
+            // NOLINTNEXTLINE(cppcoreguidelines-pro-type-static-cast-downcast): F_MORE contract
+            auto *stream = static_cast<multishot_completion *>(op);
+            stream->m_dispatch(stream, result);
+        } else if (op != nullptr) {
             op->m_result = result;
             m_running_io.fetch_sub(1, std::memory_order_relaxed);
             op->m_handle.resume();

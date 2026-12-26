@@ -110,6 +110,28 @@ class [[LLCO_AWAIT_HINT]] accept_awaiter : public completion {
     auto await_resume() const noexcept -> std::expected<int, std::error_code>;
 };
 
+// Each accepted fd belongs to the callback. Only the final CQE resumes the caller.
+template <typename F>
+concept AcceptHandler = std::is_nothrow_invocable_v<F &, int>;
+
+template <AcceptHandler F>
+class [[LLCO_AWAIT_HINT]] accept_multishot_awaiter
+    : public multishot_op<accept_multishot_awaiter<F>> {
+    ring *m_ring;
+    int   m_listener;
+    [[no_unique_address]]
+    F m_callback;
+
+  public:
+    accept_multishot_awaiter(ring &owner, int listener, F &&callback);
+    CLASS_NO_COPY_MOVE(accept_multishot_awaiter);
+
+    void on_shot(int fd) noexcept;
+    auto await_ready() const noexcept -> bool;
+    void await_suspend(std::coroutine_handle<> handle);
+    auto await_resume() noexcept -> std::expected<void, std::error_code>;
+};
+
 // One outbound connection; the address must outlive the awaiter.
 class [[LLCO_AWAIT_HINT]] connect_awaiter : public completion {
   private:

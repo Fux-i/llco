@@ -5,7 +5,9 @@
 #include <cerrno>
 #include <chrono>
 #include <cstddef>
+#include <functional>
 #include <system_error>
+#include <utility>
 
 #include <sys/socket.h>
 
@@ -155,6 +157,41 @@ inline auto accept_awaiter::await_resume() const noexcept -> std::expected<int, 
     if (m_result < 0)
         return std::unexpected{std::error_code{-m_result, std::system_category()}};
     return m_result;
+}
+
+template <AcceptHandler F>
+inline accept_multishot_awaiter<F>::accept_multishot_awaiter(ring &owner, int listener,
+                                                             F &&callback)
+    : m_ring{&owner}, m_listener{listener}, m_callback{std::move(callback)} {}
+
+template <AcceptHandler F>
+inline void accept_multishot_awaiter<F>::on_shot(int fd) noexcept {
+    // NOLINTNEXTLINE(readability-redundant-casting): match the prvalue in AcceptHandler
+    std::invoke(m_callback, int{fd});
+}
+
+template <AcceptHandler F>
+inline auto accept_multishot_awaiter<F>::await_ready() const noexcept -> bool {
+    return false;
+}
+
+template <AcceptHandler F>
+inline void accept_multishot_awaiter<F>::await_suspend(std::coroutine_handle<> handle) {
+    auto *sqe = m_ring->next_sqe();
+    ::io_uring_prep_multishot_accept(sqe, m_listener, nullptr, nullptr,
+                                     SOCK_NONBLOCK | SOCK_CLOEXEC);
+    ::io_uring_sqe_set_data(sqe, static_cast<completion *>(this));
+    this->track(*m_ring, handle);
+}
+
+template <AcceptHandler F>
+inline auto accept_multishot_awaiter<F>::await_resume() noexcept
+    -> std::expected<void, std::error_code> {
+    if (this->m_result < 0)
+        return std::unexpected{std::error_code{-this->m_result, std::system_category()}};
+    // An accept can deliver its last fd without F_MORE.
+    on_shot(this->m_result);
+    return {};
 }
 
 inline connect_awaiter::connect_awaiter(ring &owner, int fd, const ::sockaddr_in &address) noexcept

@@ -133,6 +133,11 @@ inline auto listener::accept_fd() -> io::accept_awaiter {
     return io::accept(*m_ring, m_fd);
 }
 
+template <typename F>
+inline auto listener::accept_multishot(F callback) -> io::accept_multishot_awaiter<F> {
+    return {*m_ring, m_fd, std::move(callback)};
+}
+
 inline auto listener::cancel() -> io::cancel_awaiter {
     return io::cancel(*m_ring, m_fd);
 }

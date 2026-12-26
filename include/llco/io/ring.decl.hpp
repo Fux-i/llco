@@ -74,6 +74,27 @@ class completion {
     friend class ring;
 };
 
+// Only requests producing F_MORE carry a handler. The final CQE uses completion as usual.
+class multishot_completion : public completion {
+    using handler = void (*)(multishot_completion *, int) noexcept;
+    handler m_dispatch;
+
+  protected:
+    explicit multishot_completion(handler dispatch) noexcept : m_dispatch{dispatch} {}
+    friend class ring;
+};
+
+// Bind the concrete shot handler while keeping ring independent of the callback type.
+template <typename Derived>
+class multishot_op : public multishot_completion {
+    friend Derived;
+
+    multishot_op() noexcept
+        : multishot_completion{[](multishot_completion *op, int result) noexcept {
+              static_cast<Derived *>(op)->on_shot(result);
+          }} {}
+};
+
 } // namespace llco::io
 
 #include <llco/io/ring.impl.hpp>

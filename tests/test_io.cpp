@@ -14,11 +14,14 @@
 #include <cstdint>
 #include <cstring>
 #include <expected>
+#include <memory>
 #include <span>
 #include <string_view>
 #include <system_error>
 #include <thread>
+#include <utility>
 
+#include <fcntl.h>
 #include <liburing.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
@@ -451,6 +454,69 @@ TEST(io, connect_reaches_a_listener) {
     ::close(accepted);
     ::close(fd);
     ::close(listener);
+    EXPECT_EQ(r.running_io(), 0U);
+}
+
+template <typename F>
+concept CanAccept =
+    requires(net::listener &listener, F f) { listener.accept_multishot(std::move(f)); };
+
+static_assert(CanAccept<decltype([](int) noexcept {})>);
+static_assert(!CanAccept<decltype([](int) {})>);
+
+namespace {
+
+// Drive a manual ring until both sides of an operation have completed.
+auto reap_until(io::ring &ring, auto done) -> bool {
+    return wait_until([&] {
+        ring.reap();
+        return done();
+    });
+}
+
+// A move-only handler must survive every intermediate completion.
+task<io_result<void>> accept_many(net::listener *server, unsigned *count) {
+    auto take = [count, next = std::make_unique<unsigned>()](int fd) noexcept {
+        // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): read file status flags
+        EXPECT_NE(::fcntl(fd, F_GETFL) & O_NONBLOCK, 0);
+        // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): read descriptor flags
+        EXPECT_NE(::fcntl(fd, F_GETFD) & FD_CLOEXEC, 0);
+        EXPECT_EQ(*count, *next);
+        ++*next;
+        ++*count;
+        EXPECT_EQ(::close(fd), 0);
+    };
+    co_return co_await server->accept_multishot(std::move(take));
+}
+
+} // namespace
+
+TEST(io, multishot_accepts_until_cancelled) {
+    io::ring      r;
+    net::listener listener{r};
+    unsigned      accepted = 0;
+    auto          pending  = accept_many(&listener, &accepted);
+    pending.resume();
+    r.submit();
+    constexpr unsigned connections = 3;
+    for (unsigned i = 1; i <= connections; ++i) {
+        const net::connection client{r, net::tcp_socket()};
+        auto connect = connect_once(&r, client.fd(), net::loopback(listener.port()));
+        connect.resume();
+        r.submit();
+        ASSERT_TRUE(reap_until(r, [&] { return connect.handle().done() && accepted == i; }));
+        connect.result().value();
+    }
+    EXPECT_FALSE(pending.handle().done());
+    EXPECT_EQ(r.running_io(), 1U);
+    EXPECT_EQ(r.completions(), 2 * connections);
+
+    auto cancel = cancel_once(&r, listener.fd());
+    cancel.resume();
+    r.submit();
+    ASSERT_TRUE(reap_until(r, [&] { return cancel.handle().done() && pending.handle().done(); }));
+    EXPECT_EQ(cancel.result(), true);
+    EXPECT_EQ(pending.result(), std::unexpected{std::error_code(ECANCELED, std::system_category())});
     EXPECT_EQ(r.running_io(), 0U);
 }
 

@@ -8,14 +8,17 @@
 
 #include <array>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <string_view>
 #include <system_error>
+#include <stop_token>
 #include <thread>
 #include <vector>
 
+#include <sys/socket.h>
 #include <unistd.h>
 
 using namespace llco;
@@ -118,6 +121,42 @@ TEST(tcp, scheduler_keeps_connection_io_on_its_initial_engine) {
     for (const auto &count : landed)
         total += count.load();
     EXPECT_EQ(total, ENGINES);
+}
+
+TEST(tcp, stop_during_multishot_connection_churn) {
+    scheduler::init(2);
+    net::listener         listener;
+    std::atomic<unsigned> accepted{};
+    std::atomic<bool>     finished{};
+
+    auto serve = [](net::listener *server, std::atomic<unsigned> *count,
+                    std::atomic<bool> *done) -> task<> {
+        const auto result = co_await server->accept_multishot([count](int fd) noexcept {
+            ::close(fd);
+            ++*count;
+        });
+        EXPECT_FALSE(result);
+        if (!result)
+            EXPECT_EQ(result.error(), std::errc::operation_canceled);
+        done->store(true);
+    };
+    run_at(0, serve(&listener, &accepted, &finished));
+    std::jthread clients{[address = net::loopback(listener.port())](const std::stop_token &stop) {
+        while (!stop.stop_requested()) {
+            const int   fd   = net::tcp_socket();
+            // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast): IPv4 loopback
+            const auto *peer = reinterpret_cast<const ::sockaddr *>(&address);
+            const int   rc   = ::connect(fd, peer, sizeof address);
+            EXPECT_TRUE(rc == 0 || errno == EINPROGRESS);
+            ::close(fd);
+        }
+    }};
+    EXPECT_TRUE(wait_until([&] { return accepted.load() >= ENGINES; }));
+    sync_run_at(0, stop_accept(&listener));
+    EXPECT_TRUE(wait_until([&] { return finished.load(); }));
+    clients.request_stop();
+    scheduler::stop();
+    EXPECT_EQ(scheduler::engine_at(0).ring().running_io(), 0U);
 }
 
 TEST(tcp, stop_cancels_the_pending_accept) {

@@ -162,11 +162,14 @@ inline auto accept_awaiter::await_resume() const noexcept -> std::expected<int, 
 template <AcceptHandler F>
 inline accept_multishot_awaiter<F>::accept_multishot_awaiter(ring &owner, int listener,
                                                              F &&callback)
-    : m_ring{&owner}, m_listener{listener}, m_callback{std::move(callback)} {}
+    : multishot_completion{dispatch}, m_ring{&owner}, m_listener{listener},
+      m_callback{std::move(callback)} {}
 
 template <AcceptHandler F>
-inline void accept_multishot_awaiter<F>::on_shot(int fd) noexcept {
-    std::invoke(m_callback, fd);
+inline void accept_multishot_awaiter<F>::dispatch(multishot_completion *op, int fd) noexcept {
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-static-cast-downcast): bound by the constructor
+    auto *self = static_cast<accept_multishot_awaiter *>(op);
+    std::invoke(self->m_callback, fd);
 }
 
 template <AcceptHandler F>
@@ -180,16 +183,16 @@ inline void accept_multishot_awaiter<F>::await_suspend(std::coroutine_handle<> h
     ::io_uring_prep_multishot_accept(sqe, m_listener, nullptr, nullptr,
                                      SOCK_NONBLOCK | SOCK_CLOEXEC);
     ::io_uring_sqe_set_data(sqe, static_cast<completion *>(this));
-    this->track(*m_ring, handle);
+    track(*m_ring, handle);
 }
 
 template <AcceptHandler F>
 inline auto accept_multishot_awaiter<F>::await_resume() noexcept
     -> std::expected<void, std::error_code> {
-    if (this->m_result < 0)
-        return std::unexpected{std::error_code{-this->m_result, std::system_category()}};
+    if (m_result < 0)
+        return std::unexpected{std::error_code{-m_result, std::system_category()}};
     // An accept can deliver its last fd without F_MORE.
-    on_shot(this->m_result);
+    dispatch(this, m_result);
     return {};
 }
 

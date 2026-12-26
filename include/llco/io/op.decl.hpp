@@ -115,18 +115,19 @@ template <typename F>
 concept AcceptHandler = std::is_nothrow_invocable_v<F &, int>;
 
 template <AcceptHandler F>
-class [[LLCO_AWAIT_HINT]] accept_multishot_awaiter
-    : public multishot_op<accept_multishot_awaiter<F>> {
+class [[LLCO_AWAIT_HINT]] accept_multishot_awaiter : public multishot_completion {
     ring *m_ring;
     int   m_listener;
     [[no_unique_address]]
     F m_callback;
 
+    // Delivers both intermediate and final accepted fds to the stored callback.
+    static void dispatch(multishot_completion *op, int fd) noexcept;
+
   public:
     accept_multishot_awaiter(ring &owner, int listener, F &&callback);
     CLASS_NO_COPY_MOVE(accept_multishot_awaiter);
 
-    void on_shot(int fd) noexcept;
     auto await_ready() const noexcept -> bool;
     void await_suspend(std::coroutine_handle<> handle);
     auto await_resume() noexcept -> std::expected<void, std::error_code>;

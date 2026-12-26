@@ -166,7 +166,7 @@ const int winner = co_await first->wait();
 | 带 `IORING_CQE_F_MORE` | 只分发中间结果；不减 `running_io`，不恢复协程 |
 | 不带 `F_MORE` | 减一次 `running_io` 并恢复协程。multishot 的 `await_resume()` 交付最后一个有效 fd 或返回错误 |
 
-所有可能产生 `F_MORE` 的已登记请求都必须继承 `multishot_completion`。CRTP `multishot_op<Derived>` 生成恢复具体类型的函数，只有持续请求保存这个函数指针。普通 `completion` 布局不变。raw 操作仍须清空 `user_data`。
+所有可能产生 `F_MORE` 的已登记请求都必须继承 `multishot_completion`。`accept_multishot_awaiter<F>` 构造时将静态函数 `dispatch` 的指针交给基类。中间结果和最终成功的 fd 都通过它交给同一个回调。普通 `completion` 布局不变。raw 操作仍须清空 `user_data`。
 
 库不自动重挂，也不回退到 oneshot。需要持续监听的调用者在成功终止后重新提交；关停时先在所属 engine 设置停止标志，再 `co_await listener.cancel()`，避免与最后一个成功结果竞争。取消请求和原请求各自完成，必须等原请求结束再销毁 listener。见[回显示例](../examples/multishot_echo_server.cpp)和[裸机对照](bench-accept.md)。
 

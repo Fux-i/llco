@@ -84,17 +84,6 @@ class multishot_completion : public completion {
     friend class ring;
 };
 
-// Bind the concrete shot handler while keeping ring independent of the callback type.
-template <typename Derived>
-class multishot_op : public multishot_completion {
-    friend Derived;
-
-    multishot_op() noexcept
-        : multishot_completion{[](multishot_completion *op, int result) noexcept {
-              static_cast<Derived *>(op)->on_shot(result);
-          }} {}
-};
-
 } // namespace llco::io
 
 #include <llco/io/ring.impl.hpp>

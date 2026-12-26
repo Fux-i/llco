@@ -43,6 +43,7 @@ Checks: >
   -misc-include-cleaner,
   -misc-header-include-cycle,
   -misc-non-private-member-variables-in-classes,
+  -cppcoreguidelines-avoid-do-while
   -cppcoreguidelines-non-private-member-variables-in-classes,
   -cppcoreguidelines-special-member-functions,
   -cppcoreguidelines-avoid-non-const-global-variables,

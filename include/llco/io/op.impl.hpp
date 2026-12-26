@@ -166,8 +166,7 @@ inline accept_multishot_awaiter<F>::accept_multishot_awaiter(ring &owner, int li
 
 template <AcceptHandler F>
 inline void accept_multishot_awaiter<F>::on_shot(int fd) noexcept {
-    // NOLINTNEXTLINE(readability-redundant-casting): match the prvalue in AcceptHandler
-    std::invoke(m_callback, int{fd});
+    std::invoke(m_callback, fd);
 }
 
 template <AcceptHandler F>
